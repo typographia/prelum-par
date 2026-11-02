@@ -1,0 +1,15 @@
+[package]
+name = "prelum-par"
+description = "M1: the line breaker. Knuth-Plass over a paragraph's list."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prelum-box = { path = "../prelum-box" }
+prelum-hyphen = { path = "../prelum-hyphen" }
+
+[lints]
+workspace = true

@@ -1,0 +1,311 @@
+//! The line breaker: legal breaks, demerits, hyphenation, the last line.
+//!
+//! Test names follow the obligations in spec/par.allium.  Every width is in
+//! scaled points; one "point" here is a round number of them, so the badness
+//! arithmetic is easy to follow.
+
+use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
+use prelum_hyphen::Hyphenation;
+use prelum_par::{break_lines, Hyphenator, Line, Params};
+
+/// One point.
+const PT: Scaled = 65_536;
+
+/// A word: one glyph of the given width in points.
+fn word(points: i64) -> Node {
+    Node::glyph(
+        0,
+        0,
+        Dimensions::new((points * i64::from(PT)) as Scaled, 0, 0),
+    )
+}
+
+fn glue(points: i64, stretch: i64, shrink: i64) -> Node {
+    Node::glue(Glue::new(
+        (points * i64::from(PT)) as Scaled,
+        (stretch * i64::from(PT)) as Scaled,
+        (shrink * i64::from(PT)) as Scaled,
+    ))
+}
+
+/// The words, separated by the same glue.
+fn words(widths: &[i64], between: Node) -> Vec<Node> {
+    let mut list = Vec::new();
+    for (i, w) in widths.iter().enumerate() {
+        if i > 0 {
+            list.push(between.clone());
+        }
+        list.push(word(*w));
+    }
+    list
+}
+
+/// Plain's paragraph parameters, with a given \hsize in points.
+fn params(points: i64) -> Params {
+    Params {
+        width: (points * i64::from(PT)) as Scaled,
+        par_fillskip: Glue::new(0, PT, 0).with_stretch_order(Order::Fil),
+        left_skip: Glue::default(),
+        right_skip: Glue::default(),
+        pretolerance: 100,
+        tolerance: 200,
+        line_penalty: 10,
+        hyphen_penalty: 50,
+        ex_hyphen_penalty: 50,
+        adj_demerits: 10_000,
+        double_hyphen_demerits: 10_000,
+        final_hyphen_demerits: 5_000,
+        emergency_stretch: 0,
+    }
+}
+
+fn break_with(list: &[Node], params: &Params) -> Vec<Line> {
+    break_lines(list, params, None)
+}
+
+fn line_count(list: &[Node], params: &Params) -> usize {
+    break_with(list, params).len()
+}
+
+/// The words of a line, counted as its glyphs.
+fn glyphs(line: &Line) -> usize {
+    line.nodes
+        .iter()
+        .filter(|n| matches!(n, Node::Glyph(_)))
+        .count()
+}
+
+// ----------------------------------------------------------------
+// Legal breaks
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_break_is_legal_at_glue_penalty_or_kern() {
+    // Three 40 point words do not fit in a 100 point line, so the break
+    // after the second word is the only way to two lines.
+    let p = params(100);
+    let g = || glue(0, 100, 0);
+    // A glue between two words.
+    let list = vec![word(40), g(), word(40), g(), word(40)];
+    assert_eq!(line_count(&list, &p), 2);
+    // A penalty below infinity.
+    let list = vec![word(40), g(), word(40), Node::penalty(0), word(40)];
+    assert_eq!(line_count(&list, &p), 2);
+    // A kern that is followed by glue.
+    let list = vec![word(40), g(), word(40), Node::kern(0), g(), word(40)];
+    assert_eq!(line_count(&list, &p), 2);
+}
+
+#[test]
+fn rule_failure_a_break_is_legal_at_glue_penalty_or_kern_1() {
+    let p = params(100);
+    // A kern with no glue after it is not a breakpoint, so the 120 points of
+    // word stay on one overfull line.
+    let list = vec![word(40), glue(0, 100, 0), word(40), Node::kern(0), word(40)];
+    assert_eq!(line_count(&list, &p), 1);
+    // An infinite penalty forbids the break (tex.web:16406).
+    let list = vec![
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::penalty(10_000),
+        word(40),
+    ];
+    assert_eq!(line_count(&list, &p), 1);
+}
+
+// ----------------------------------------------------------------
+// Demerits
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_lines_have_the_fewest_demerits() {
+    // 60 + 30 on the first line is 90, which costs 3 in badness; 60 alone
+    // costs 236.  The cheaper sequence is the one chosen.
+    let p = params(100);
+    let list = words(&[60, 30, 60], glue(0, 30, 0));
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(glyphs(&lines[0]), 2);
+    assert_eq!(glyphs(&lines[1]), 1);
+}
+
+#[test]
+fn rule_failure_the_lines_have_the_fewest_demerits_1() {
+    // 90 points of word in a 100 point line: the only sequence is one line.
+    let p = params(100);
+    let list = words(&[90, 10], glue(0, 10, 0));
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(glyphs(&lines[0]), 2);
+}
+
+#[test]
+fn rule_success_a_fitness_class_change_costs_demerits() {
+    // Two lines of 60 and 90 leave a very loose line next to a decent one.
+    // That jump is free at \adjdemerits=0 and costs 10000 when it is not,
+    // which is enough to make three lines the better bargain.
+    let list = words(&[20, 40, 50, 20, 20], glue(0, 40, 0));
+    let mut p = params(100);
+    p.adj_demerits = 0;
+    assert_eq!(line_count(&list, &p), 2);
+    p.adj_demerits = 10_000;
+    assert_eq!(line_count(&list, &p), 3);
+}
+
+#[test]
+fn rule_failure_a_fitness_class_change_costs_demerits_1() {
+    // Two decent lines are one class apart at most, so \adjdemerits changes
+    // nothing.
+    let list = words(&[50, 50, 50, 50], glue(0, 100, 0));
+    let mut p = params(100);
+    p.adj_demerits = 0;
+    let without = break_with(&list, &p);
+    p.adj_demerits = 10_000;
+    let with = break_with(&list, &p);
+    assert_eq!(without.len(), 2);
+    assert_eq!(with.len(), 2);
+    assert_eq!(glyphs(&without[0]), glyphs(&with[0]));
+}
+
+// ----------------------------------------------------------------
+// Overfull lines
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_an_overfull_line_is_reported() {
+    // 120 points of word in a 100 point line cannot shrink at all.
+    let p = params(100);
+    let lines = break_with(&[word(120)], &p);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].overfull);
+    assert_eq!(lines[0].badness, 10_001);
+}
+
+#[test]
+fn rule_failure_an_overfull_line_is_reported_1() {
+    // A line that fits is not overfull, and its badness says how loose it is.
+    let p = params(100);
+    let lines = break_with(&[word(90)], &p);
+    assert_eq!(lines.len(), 1);
+    assert!(!lines[0].overfull);
+    assert!(lines[0].badness < 10_000);
+}
+
+// ----------------------------------------------------------------
+// Hyphenation
+// ----------------------------------------------------------------
+
+/// A table that breaks "aaaa" after the second letter.
+fn aaaa() -> Hyphenation {
+    let mut h = Hyphenation::new();
+    h.insert_pattern(0, b"aa", &[0, 1, 0]).expect("a pattern");
+    h
+}
+
+fn hyphenator<'a>(table: &'a Hyphenation, lccode: &'a [u8; 256]) -> Hyphenator<'a> {
+    let mut hyphen = Dimensions::new(10 * PT, 0, 0);
+    hyphen.width = 10 * PT;
+    Hyphenator {
+        table,
+        lccode,
+        language: 0,
+        left: 1,
+        right: 1,
+        hyphen: Node::glyph(0, b'-'.into(), hyphen),
+    }
+}
+
+#[test]
+fn rule_success_hyphenation_inserts_a_discretionary() {
+    // Four 30 point letters are 120 wide; the hyphen point after the second
+    // letter lets the line end at 60 plus the 10 point hyphen.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = Vec::new();
+    for i in 0..4 {
+        if i > 0 {
+            list.push(Node::disc(
+                vec![Node::glyph(0, 45, Dimensions::new(10 * PT, 0, 0))],
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        list.push(Node::glyph(
+            0,
+            u32::from(b'a'),
+            Dimensions::new(30 * PT, 0, 0),
+        ));
+    }
+    let p = params(100);
+    let lines = break_lines(&list, &p, Some(&h));
+    assert!(
+        lines[0].hyphenated,
+        "the first line ends at a discretionary"
+    );
+    match &lines[0].nodes[lines[0].nodes.len() - 2] {
+        Node::Glyph(g) => assert_eq!(g.ch, u32::from(b'-')),
+        other => panic!("expected the hyphen, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_failure_hyphenation_inserts_a_discretionary_1() {
+    // Without a hyphen point the word cannot be broken.
+    let table = Hyphenation::new();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let list = vec![
+        Node::glyph(0, u32::from(b'a'), Dimensions::new(30 * PT, 0, 0)),
+        Node::glyph(0, u32::from(b'a'), Dimensions::new(30 * PT, 0, 0)),
+        Node::glyph(0, u32::from(b'a'), Dimensions::new(30 * PT, 0, 0)),
+        Node::glyph(0, u32::from(b'a'), Dimensions::new(30 * PT, 0, 0)),
+    ];
+    let p = params(100);
+    let lines = break_lines(&list, &p, Some(&h));
+    assert_eq!(lines.len(), 1);
+    assert!(!lines[0].hyphenated);
+    assert!(lines[0].overfull);
+}
+
+// ----------------------------------------------------------------
+// The last line
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_last_line_takes_the_parfillskip() {
+    let p = params(100);
+    let list = words(&[30, 30, 30], glue(0, 100, 0));
+    let lines = break_with(&list, &p);
+    let last = lines.last().expect("a line");
+    // \rightskip is appended after \parfillskip (tex.web:17400).
+    let fillskip = &last.nodes[last.nodes.len() - 2];
+    match fillskip {
+        Node::Glue(g) => {
+            assert_eq!(g.stretch_order, Order::Fil);
+            assert_eq!(g.stretch, PT);
+        }
+        other => panic!("expected the parfillskip, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_failure_the_last_line_takes_the_parfillskip_1() {
+    // Only the last line is closed by \parfillskip.
+    let p = params(100);
+    let list = words(&[40, 40, 40], glue(0, 100, 0));
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    for node in &lines[0].nodes {
+        if let Node::Glue(g) = node {
+            assert_ne!(
+                g.stretch_order,
+                Order::Fil,
+                "the first line has no fillskip"
+            );
+        }
+    }
+}
