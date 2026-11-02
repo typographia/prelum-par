@@ -9,7 +9,7 @@
 //! over all pairs of breakpoints: the delta nodes are a memory trick, and the
 //! chosen path is the same.
 
-use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
+use prelum_box::{badness, Dimensions, Glue, Node, Order, Scaled};
 use prelum_font_tfm::{set_word, Piece, Tfm};
 use prelum_hyphen::Hyphenation;
 
@@ -245,29 +245,6 @@ fn breaks_of(list: &[Node], hyphenate: bool) -> Vec<Break> {
         forced: true,
     });
     breaks
-}
-
-/// "badness" (tex.web:16280).
-fn badness(t: i64, s: i64) -> i32 {
-    if t == 0 {
-        return 0;
-    }
-    if s <= 0 {
-        return INF_BAD;
-    }
-    let r = if t <= 7_230_584 {
-        t * 297 / s
-    } else if s >= 1_663_497 {
-        t / (s / 297)
-    } else {
-        t
-    };
-    if r > 1290 {
-        INF_BAD
-    } else {
-        // r^3 / 2^18, rounded to the nearest integer (tex.web:2346).
-        ((r * r * r + 131_072) / 262_144) as i32
-    }
 }
 
 /// The badness and fitness class of a line that is "shortfall" away from the
