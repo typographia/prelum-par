@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 prelum-box = { path = "../prelum-box" }
+prelum-font-tfm = { path = "../prelum-font-tfm" }
 prelum-hyphen = { path = "../prelum-hyphen" }
 
 [lints]

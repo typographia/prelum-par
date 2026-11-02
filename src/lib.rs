@@ -9,8 +9,18 @@
 //! over all pairs of breakpoints: the delta nodes are a memory trick, and the
 //! chosen path is the same.
 
-use prelum_box::{Glue, Node, Order, Scaled};
+use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
+use prelum_font_tfm::{set_word, Piece, Tfm};
 use prelum_hyphen::Hyphenation;
+
+/// The metrics the hyphenation pass reads when it has to re-set a word.
+///
+/// A break inside a ligature makes TeX delete the word's nodes and set them
+/// again around the hyphen (tex.web:17622), which needs the lig/kern program.
+pub trait FontMetrics {
+    /// The TFM of a font id, if the font has metrics.
+    fn tfm(&self, font: u16) -> Option<&Tfm>;
+}
 
 /// The paragraph parameters "line_break" reads (tex.web:16054).
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +55,7 @@ pub struct Params {
 
 /// What "hyphenate" needs to find the hyphen points of a word
 /// (tex.web:17558).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Hyphenator<'a> {
     /// The pattern tables, filled by "\patterns" and "\hyphenation".
     pub table: &'a Hyphenation,
@@ -58,6 +68,9 @@ pub struct Hyphenator<'a> {
     pub right: u8,
     /// The hyphen glyph, put in the pre-break text.
     pub hyphen: Node,
+    /// Where the metrics come from, when a word may be re-set.  Without it a
+    /// break is only ever put between two nodes, never inside a ligature.
+    pub metrics: Option<&'a dyn FontMetrics>,
 }
 
 /// One line, with what the rest of the paragraph builder needs to know.
@@ -548,13 +561,13 @@ fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
     let mut out = Vec::with_capacity(list.len());
     let mut i = 0;
     while i < list.len() {
-        if !matches!(list[i], Node::Glyph(_)) {
+        if !is_letter_node(&list[i]) {
             out.push(list[i].clone());
             i += 1;
             continue;
         }
         let start = i;
-        while i < list.len() && matches!(list[i], Node::Glyph(_)) {
+        while i < list.len() && is_letter_node(&list[i]) {
             i += 1;
         }
         hyphenate_run(&list[start..i], h, &mut out);
@@ -562,15 +575,37 @@ fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
     out
 }
 
-/// The letter a glyph stands for, or 0 when "\lccode" makes it no letter.
+/// Whether a node can be part of a word: a character, or a ligature made of
+/// characters.
+fn is_letter_node(node: &Node) -> bool {
+    matches!(node, Node::Glyph(_) | Node::Ligature(_))
+}
+
+/// The letter a node stands for, or 0 when "\lccode" makes it no letter.
+///
+/// A ligature is a letter when every character it replaced is one
+/// (tex.web:17622).
 fn letter_of(node: &Node, lccode: &[u8; 256]) -> u8 {
     match node {
         Node::Glyph(g) if g.ch < 256 => lccode[g.ch as usize],
+        Node::Ligature(l) => {
+            let mut letter = 0;
+            for &c in &l.components {
+                let lc = lccode[usize::from(c)];
+                if lc == 0 {
+                    return 0;
+                }
+                if letter == 0 {
+                    letter = lc;
+                }
+            }
+            letter
+        }
         _ => 0,
     }
 }
 
-/// Hyphenate the maximal runs of letters inside one run of glyphs.
+/// Hyphenate the maximal runs of letters inside one run of nodes.
 fn hyphenate_run(run: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
     let mut i = 0;
     while i < run.len() {
@@ -583,19 +618,132 @@ fn hyphenate_run(run: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
         while i < run.len() && letter_of(&run[i], h.lccode) != 0 {
             i += 1;
         }
-        let word: Vec<u8> = run[start..i]
-            .iter()
-            .map(|n| letter_of(n, h.lccode))
-            .collect();
-        let points = h.table.hyphenate(h.language, &word, h.left, h.right);
-        for (k, node) in run[start..i].iter().enumerate() {
-            // A point is a gap: point k is between letters k - 1 and k.
-            if k > 0 && points.contains(&(k as u8)) {
-                out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
-            }
-            out.push(node.clone());
+        hyphenate_word(&run[start..i], h, out);
+    }
+}
+
+/// One word: find its hyphen points and put a discretionary at each.
+///
+/// The characters of the word are the glyphs and, for a ligature, the
+/// characters it replaced.  When a point falls inside a ligature the word has
+/// to be set again around the hyphen, because a ligature that is broken is
+/// not the same glyphs on both sides (tex.web:17622); otherwise the nodes are
+/// kept and the hyphens go between them.
+fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
+    let mut chars: Vec<u32> = Vec::new();
+    let mut starts: Vec<usize> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        starts.push(chars.len());
+        match node {
+            Node::Glyph(g) => chars.push(g.ch),
+            Node::Ligature(l) => chars.extend(l.components.iter().map(|&c| u32::from(c))),
+            _ => {}
         }
     }
+    let letters: Vec<u8> = chars
+        .iter()
+        .map(|&c| if c < 256 { h.lccode[c as usize] } else { 0 })
+        .collect();
+    // The table returns TeX's hyf array: a non-zero value at p means a break
+    // between letter p - 1 and letter p, counted from one (tex.web:17558).
+    let hyf = h.table.hyphenate(h.language, &letters, h.left, h.right);
+    let points: Vec<u8> = (1..hyf.len())
+        .filter(|&p| hyf[p] % 2 == 1)
+        .map(|p| p as u8)
+        .collect();
+    if points.is_empty() {
+        out.extend(nodes.iter().cloned());
+        return;
+    }
+    if nodes.iter().any(|n| matches!(n, Node::Ligature(_))) {
+        if let Some(reset) = reset_word(nodes, &chars, &points, h) {
+            out.extend(reset);
+            return;
+        }
+    }
+    for (k, node) in nodes.iter().enumerate() {
+        // A point is a gap: point k is between letters k - 1 and k.
+        if k > 0 && points.contains(&(starts[k] as u8)) {
+            out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
+        }
+        out.push(node.clone());
+    }
+}
+
+/// Set a word again around its hyphens (tex.web:17622).
+///
+/// The pieces between two hyphens are set by the same ligature program that
+/// set the word, so "difficult" becomes dif-ficult and not dif-fi-cult.
+fn reset_word(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) -> Option<Vec<Node>> {
+    let metrics = h.metrics?;
+    let font = match nodes.first()? {
+        Node::Glyph(g) => g.font,
+        Node::Ligature(l) => l.font,
+        _ => return None,
+    };
+    // TeX hyphenates a word only while it stays in one font (tex.web:17574).
+    for node in nodes {
+        let same = match node {
+            Node::Glyph(g) => g.font == font,
+            Node::Ligature(l) => l.font == font,
+            _ => false,
+        };
+        if !same {
+            return None;
+        }
+    }
+    let tfm = metrics.tfm(font)?;
+    // The word began at the left boundary when its first node says so.
+    let boundary = matches!(nodes.first(), Some(Node::Ligature(l)) if l.boundaries & 2 != 0);
+
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    for &p in points {
+        let p = usize::from(p);
+        if p <= from || p > chars.len() {
+            continue;
+        }
+        out.extend(pieces(
+            set_word(tfm, &chars[from..p], boundary && from == 0),
+            font,
+        ));
+        out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
+        from = p;
+    }
+    out.extend(pieces(
+        set_word(tfm, &chars[from..], boundary && from == 0),
+        font,
+    ));
+    Some(out)
+}
+
+/// The nodes a word-setting result becomes.
+fn pieces(pieces: Vec<Piece>, font: u16) -> Vec<Node> {
+    pieces
+        .into_iter()
+        .filter_map(|piece| match piece {
+            Piece::Glyph { ch, info } => Some(Node::glyph(
+                font,
+                ch,
+                Dimensions::new(info.width, info.height, info.depth),
+            )),
+            Piece::Ligature {
+                ch,
+                info,
+                components,
+                boundaries,
+            } => Some(Node::ligature(
+                font,
+                ch,
+                Dimensions::new(info.width, info.height, info.depth),
+                components,
+                boundaries,
+            )),
+            Piece::Kern(width) => Some(Node::kern(width)),
+            // The interpreter has already reported a missing character.
+            Piece::Missing(_) => None,
+        })
+        .collect()
 }
 
 /// "post_line_break" (tex.web:17260): cut the list at the chosen breaks.

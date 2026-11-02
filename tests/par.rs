@@ -5,6 +5,7 @@
 //! arithmetic is easy to follow.
 
 use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
+use prelum_font_tfm::Tfm;
 use prelum_hyphen::Hyphenation;
 use prelum_par::{break_lines, Hyphenator, Line, Params};
 
@@ -213,6 +214,7 @@ fn hyphenator<'a>(table: &'a Hyphenation, lccode: &'a [u8; 256]) -> Hyphenator<'
         left: 1,
         right: 1,
         hyphen: Node::glyph(0, b'-'.into(), hyphen),
+        metrics: None,
     }
 }
 
@@ -308,4 +310,171 @@ fn rule_failure_the_last_line_takes_the_parfillskip_1() {
             );
         }
     }
+}
+
+/// cmr10's metrics, for the tests that need a real ligature program.
+struct Metrics(Tfm);
+
+impl prelum_par::FontMetrics for Metrics {
+    fn tfm(&self, _font: u16) -> Option<&Tfm> {
+        Some(&self.0)
+    }
+}
+
+fn cmr10() -> Option<Tfm> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests/cmr10.tfm");
+    let bytes = std::fs::read(path).ok()?;
+    Tfm::parse(&bytes).ok()
+}
+
+fn dims_of(tfm: &Tfm, ch: u8) -> Dimensions {
+    let info = tfm.char_info(u16::from(ch)).expect("the character exists");
+    Dimensions::new(info.width, info.height, info.depth)
+}
+
+// ----------------------------------------------------------------
+// rule-success.AHyphenInsideALigatureResetsTheWord
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_hyphen_inside_a_ligature_resets_the_word() {
+    let Some(tfm) = cmr10() else {
+        return;
+    };
+    // "office": o, the ffi ligature, c, e, after a filler word and a space.
+    let ffi = tfm.char_info(0x0E).expect("ffi");
+    let metrics = Metrics(tfm);
+    let list = vec![
+        Node::glyph(1, u32::from(b'x'), Dimensions::new(200_000, 0, 0)),
+        Node::glue(Glue::new(0, 300_000, 0)),
+        Node::glyph(1, u32::from(b'o'), dims_of(&metrics.0, b'o')),
+        Node::ligature(
+            1,
+            0x0E,
+            Dimensions::new(ffi.width, ffi.height, ffi.depth),
+            vec![b'f', b'f', b'i'],
+            0,
+        ),
+        Node::glyph(1, u32::from(b'c'), dims_of(&metrics.0, b'c')),
+        Node::glyph(1, u32::from(b'e'), dims_of(&metrics.0, b'e')),
+    ];
+    let mut table = Hyphenation::new();
+    table.insert_exception(0, b"office", &[2]);
+    let mut lccode = [0u8; 256];
+    for c in b"office" {
+        lccode[usize::from(*c)] = *c;
+    }
+    let hyphen = Node::glyph(1, u32::from(b'-'), dims_of(&metrics.0, b'-'));
+    let h = Hyphenator {
+        table: &table,
+        lccode: &lccode,
+        language: 0,
+        left: 1,
+        right: 1,
+        hyphen,
+        metrics: Some(&metrics),
+    };
+    // Wide enough for "fice" but not for "office": the only feasible break is
+    // the one inside the ffi ligature, and the space before it supplies the
+    // stretch the first line needs.
+    let width = 1_000_000;
+    let p = Params {
+        width,
+        ..params(100)
+    };
+    let lines = break_lines(&list, &p, Some(&h));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].hyphenated);
+
+    // The first line is o f -, not o followed by the whole ligature.
+    let first: Vec<u32> = lines[0]
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::Glyph(g) => Some(g.ch),
+            Node::Ligature(l) => Some(l.ch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        first,
+        vec![
+            u32::from(b'x'),
+            u32::from(b'o'),
+            u32::from(b'f'),
+            u32::from(b'-')
+        ]
+    );
+
+    // The second line was set again: fice is fi-c-e, not f-f-i-c-e.
+    let second: Vec<(u32, Vec<u8>)> = lines[1]
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::Glyph(g) => Some((g.ch, Vec::new())),
+            Node::Ligature(l) => Some((l.ch, l.components.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        second,
+        vec![
+            (0x0C, vec![b'f', b'i']),
+            (u32::from(b'c'), Vec::new()),
+            (u32::from(b'e'), Vec::new()),
+        ]
+    );
+}
+
+// ----------------------------------------------------------------
+// rule-failure.AHyphenInsideALigatureResetsTheWord.1
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_failure_a_hyphen_inside_a_ligature_resets_the_word_1() {
+    let Some(tfm) = cmr10() else {
+        return;
+    };
+    let ffi = tfm.char_info(0x0E).expect("ffi");
+    let metrics = Metrics(tfm);
+    let list = vec![
+        Node::glyph(1, u32::from(b'o'), dims_of(&metrics.0, b'o')),
+        Node::ligature(
+            1,
+            0x0E,
+            Dimensions::new(ffi.width, ffi.height, ffi.depth),
+            vec![b'f', b'f', b'i'],
+            0,
+        ),
+        Node::glyph(1, u32::from(b'c'), dims_of(&metrics.0, b'c')),
+        Node::glyph(1, u32::from(b'e'), dims_of(&metrics.0, b'e')),
+    ];
+    let mut table = Hyphenation::new();
+    // A point between the f and the i stays inside the ligature too, but a
+    // point after the whole word is not a break at all.
+    table.insert_exception(0, b"office", &[6]);
+    let mut lccode = [0u8; 256];
+    for c in b"office" {
+        lccode[usize::from(*c)] = *c;
+    }
+    let hyphen = Node::glyph(1, u32::from(b'-'), dims_of(&metrics.0, b'-'));
+    let h = Hyphenator {
+        table: &table,
+        lccode: &lccode,
+        language: 0,
+        left: 1,
+        right: 1,
+        hyphen,
+        metrics: Some(&metrics),
+    };
+    let p = Params {
+        width: 1_000_000,
+        ..params(100)
+    };
+    let lines = break_lines(&list, &p, Some(&h));
+    // With no point to break at the word is set as it was, ligature and all.
+    assert_eq!(lines.len(), 1);
+    assert!(matches!(lines[0].nodes[1], Node::Ligature(_)));
+    assert!(!lines[0].hyphenated);
 }
