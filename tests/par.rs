@@ -115,6 +115,46 @@ fn rule_failure_a_break_is_legal_at_glue_penalty_or_kern_1() {
     assert_eq!(line_count(&list, &p), 1);
 }
 
+#[test]
+fn rule_success_a_break_node_stays_in_the_line() {
+    let p = params(100);
+    // A break taken at a penalty keeps the penalty node, right before the
+    // \rightskip glue that takes the place of the glue the break removed.
+    let list = vec![
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::penalty(0),
+        word(40),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    let tail: Vec<&Node> = lines[0].nodes.iter().rev().take(2).collect();
+    assert!(matches!(tail[0], Node::Glue(_)), "{:?}", lines[0].nodes);
+    assert!(matches!(tail[1], Node::Penalty(0)), "{:?}", lines[0].nodes);
+}
+
+#[test]
+fn rule_failure_a_break_node_stays_in_the_line_1() {
+    let p = params(100);
+    // A break taken at a glue drops the glue: only the rightskip is left.
+    let list = vec![
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    assert!(
+        !lines[0].nodes.iter().any(|n| matches!(n, Node::Penalty(_))),
+        "{:?}",
+        lines[0].nodes
+    );
+    assert!(matches!(lines[0].nodes.last(), Some(Node::Glue(_))));
+}
+
 // ----------------------------------------------------------------
 // Demerits
 // ----------------------------------------------------------------

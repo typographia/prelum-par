@@ -747,11 +747,21 @@ fn build_lines(list: &[Node], path: &[usize], params: &Params) -> Vec<Line> {
         if let Some(Node::Discretionary(d)) = list.get(end) {
             nodes.extend(d.pre.iter().cloned());
         }
+        // A break taken at a penalty keeps the penalty node, which sits
+        // before the rightskip glue in the packed line.  A glue break drops
+        // the glue, and a discretionary replaces itself.
+        if let Some(node @ Node::Penalty(_)) = list.get(end) {
+            nodes.push(node.clone());
+        }
         // \rightskip takes the place of the glue the break removed, and
         // \leftskip opens every line but the first (tex.web:17380).
         nodes.push(Node::glue(params.right_skip));
-        if from.is_some() && params.left_skip != Glue::ZERO {
-            nodes.insert(0, Node::glue(params.left_skip));
+        // TeX compares the specification with zero_glue, and scan_glue hands
+        // back zero_glue for anything whose three dimensions are zero, so a
+        // zero \leftskip adds no node however it was written (tex.web:8529).
+        let left = params.left_skip;
+        if from.is_some() && (left.width != 0 || left.stretch != 0 || left.shrink != 0) {
+            nodes.insert(0, Node::glue(left));
         }
         let sums = list_sums(&nodes);
         let shortfall = i64::from(params.width) - sums.width;
