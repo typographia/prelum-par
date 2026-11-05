@@ -504,6 +504,12 @@ fn run_pass(
 #[must_use]
 pub fn break_lines(list: &[Node], params: &Params, hyphenator: Option<&Hyphenator>) -> Vec<Line> {
     let plain = with_parfillskip(list, params.par_fillskip);
+    // The first pass does not hyphenate, so a path it finds numbers the nodes
+    // of `plain`; the later passes number those of `broken`, which has a
+    // discretionary at every hyphen point.  Building the lines from the wrong
+    // one cuts the last line short: its \parfillskip is gone, so the line is
+    // set with finite glue instead of fil.
+    let mut source: &[Node] = &plain;
     let mut path = None;
     if params.pretolerance >= 0 {
         path = run_pass(&plain, params, params.pretolerance, false, false, 0);
@@ -513,10 +519,12 @@ pub fn break_lines(list: &[Node], params: &Params, hyphenator: Option<&Hyphenato
     let hyphenated = hyphenator.map(|h| hyphenate_words(&plain, h));
     let broken = hyphenated.as_deref().unwrap_or(&plain);
     if path.is_none() {
+        source = broken;
         let final_pass = params.emergency_stretch <= 0;
         path = run_pass(broken, params, params.tolerance, true, final_pass, 0);
     }
     if path.is_none() {
+        source = broken;
         path = run_pass(
             broken,
             params,
@@ -527,7 +535,7 @@ pub fn break_lines(list: &[Node], params: &Params, hyphenator: Option<&Hyphenato
         );
     }
     match path {
-        Some(path) => build_lines(broken, &path, params),
+        Some(path) => build_lines(source, &path, params),
         None => build_lines(&plain, &[plain.len()], params),
     }
 }

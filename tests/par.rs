@@ -352,6 +352,42 @@ fn rule_failure_the_last_line_takes_the_parfillskip_1() {
     }
 }
 
+#[test]
+fn the_last_line_keeps_its_fillskip_when_hyphenation_is_available() {
+    // This paragraph fits \pretolerance, so the first pass breaks it without
+    // looking at a discretionary.  The hyphenator still rewrites the list, and
+    // the breaks found in the first pass must be read against the list they
+    // numbered: otherwise the last line stops before its \parfillskip and is
+    // set with finite glue instead of fil.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = Vec::new();
+    for i in 0..3 {
+        if i > 0 {
+            list.push(glue(5, 100, 1));
+        }
+        for _ in 0..4 {
+            list.push(Node::glyph(
+                0,
+                u32::from(b'a'),
+                Dimensions::new(10 * PT, 0, 0),
+            ));
+        }
+    }
+    let p = params(100);
+    let lines = break_lines(&list, &p, Some(&h));
+    let last = lines.last().expect("a line");
+    assert!(
+        last.nodes
+            .iter()
+            .any(|node| matches!(node, Node::Glue(g) if g.stretch_order == Order::Fil)),
+        "the last line keeps its parfillskip: {:?}",
+        last.nodes
+    );
+}
+
 /// cmr10's metrics, for the tests that need a real ligature program.
 struct Metrics(Tfm);
 
