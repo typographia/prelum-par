@@ -53,6 +53,57 @@ pub struct Params {
     pub emergency_stretch: Scaled,
 }
 
+/// The width and the indent of each line: `\parshape`, `\hangindent`, or
+/// neither (tex.web:16677).
+///
+/// `\parshape` wins over `\hangindent`, and either one replaces the single
+/// width `\hsize` gives.  The indent is not part of the line: TeX packs the
+/// line to the width and shifts the box right by the indent
+/// (tex.web:17433).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shape<'a> {
+    /// `\parshape`: the indent and width of each line.  The last entry
+    /// applies to every line after it.
+    pub lines: &'a [(Scaled, Scaled)],
+    /// `\hangafter`: the last line the hanging indent applies to, or the
+    /// first line it stops applying to when negative.
+    pub hang_after: i32,
+    /// `\hangindent`: how far the hanging lines are indented, and how much
+    /// narrower they are.
+    pub hang_indent: Scaled,
+}
+
+impl Shape<'_> {
+    /// The indent and the width of line `line`, counting from one
+    /// (tex.web:16743).
+    #[must_use]
+    pub fn at(&self, line: i32, hsize: Scaled) -> (Scaled, Scaled) {
+        if !self.lines.is_empty() {
+            let last = self.lines.len() - 1;
+            let index = usize::try_from(line.max(1) - 1).unwrap_or(last).min(last);
+            return self.lines[index];
+        }
+        if self.hang_indent == 0 {
+            return (0, hsize);
+        }
+        // The hanging lines are indented by \hangindent and that much
+        // narrower; a negative \hangindent indents by nothing but still
+        // narrows the line (tex.web:16720).
+        let indent = self.hang_indent.max(0);
+        let width = hsize.saturating_sub(self.hang_indent.abs());
+        let hanging = if self.hang_after < 0 {
+            line <= self.hang_after.abs()
+        } else {
+            line > self.hang_after
+        };
+        if hanging {
+            (indent, width)
+        } else {
+            (0, hsize)
+        }
+    }
+}
+
 /// What "hyphenate" needs to find the hyphen points of a word
 /// (tex.web:17558).
 #[derive(Clone)]
@@ -285,6 +336,10 @@ struct State {
     prev_fit: usize,
     /// This line ended at a discretionary.
     flagged: bool,
+    /// The number of the line that starts here, counting from one.  TeX keeps
+    /// it on the active node (tex.web:16704); `\parshape` and `\hangindent`
+    /// read it to decide how wide the next line is.
+    line: i32,
 }
 
 /// The demerits of one line (tex.web:16900).
@@ -356,6 +411,7 @@ fn line_start(list: &[Node], from: Option<usize>) -> usize {
 fn run_pass(
     list: &[Node],
     params: &Params,
+    shape: Shape<'_>,
     threshold: i32,
     hyphenate: bool,
     final_pass: bool,
@@ -404,6 +460,7 @@ fn run_pass(
         prev: 0,
         prev_fit: DECENT,
         flagged: false,
+        line: 1,
     });
     let mut active: Vec<usize> = vec![0];
 
@@ -424,7 +481,19 @@ fn run_pass(
             let mut seg = segment(from, brk.at, post, pre_sums[j]);
             seg.stretch[Order::Normal.index()] += extra_stretch;
 
-            let shortfall = i64::from(params.width) - seg.width;
+            // `\parshape` and `\hangindent` make the line width depend on the
+            // line number (tex.web:16743).  TeX keeps that number on each
+            // active node; here the states at one break can only disagree
+            // when a different number of lines reached it, and the shortest
+            // path's count is the one used.
+            let line = states[a]
+                .iter()
+                .flatten()
+                .map(|state| state.line)
+                .min()
+                .unwrap_or(1);
+            let (_, width) = shape.at(line, params.width);
+            let shortfall = i64::from(width) - seg.width;
             let (b, fit) = badness_and_fit(shortfall, &seg);
 
             // An overfull line, or a forced break, ends the life of the
@@ -458,6 +527,7 @@ fn run_pass(
                         prev: a,
                         prev_fit,
                         flagged: brk.flagged,
+                        line: line + 1,
                     });
                 }
                 any = true;
@@ -502,7 +572,12 @@ fn run_pass(
 /// "\tolerance" and the hyphenator; the third adds "\emergencystretch".  A
 /// paragraph that fails all three is set with overfull lines.
 #[must_use]
-pub fn break_lines(list: &[Node], params: &Params, hyphenator: Option<&Hyphenator>) -> Vec<Line> {
+pub fn break_lines(
+    list: &[Node],
+    params: &Params,
+    shape: Shape<'_>,
+    hyphenator: Option<&Hyphenator>,
+) -> Vec<Line> {
     let plain = with_parfillskip(list, params.par_fillskip);
     // The first pass does not hyphenate, so a path it finds numbers the nodes
     // of `plain`; the later passes number those of `broken`, which has a
@@ -512,7 +587,7 @@ pub fn break_lines(list: &[Node], params: &Params, hyphenator: Option<&Hyphenato
     let mut source: &[Node] = &plain;
     let mut path = None;
     if params.pretolerance >= 0 {
-        path = run_pass(&plain, params, params.pretolerance, false, false, 0);
+        path = run_pass(&plain, params, shape, params.pretolerance, false, false, 0);
     }
     // Hyphenation inserts a discretionary at every hyphen point of every
     // word, once, before the second pass looks for breaks.
@@ -521,13 +596,14 @@ pub fn break_lines(list: &[Node], params: &Params, hyphenator: Option<&Hyphenato
     if path.is_none() {
         source = broken;
         let final_pass = params.emergency_stretch <= 0;
-        path = run_pass(broken, params, params.tolerance, true, final_pass, 0);
+        path = run_pass(broken, params, shape, params.tolerance, true, final_pass, 0);
     }
     if path.is_none() {
         source = broken;
         path = run_pass(
             broken,
             params,
+            shape,
             params.tolerance,
             true,
             true,

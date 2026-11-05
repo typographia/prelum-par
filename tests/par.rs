@@ -7,7 +7,7 @@
 use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
 use prelum_font_tfm::Tfm;
 use prelum_hyphen::Hyphenation;
-use prelum_par::{break_lines, Hyphenator, Line, Params};
+use prelum_par::{break_lines, Hyphenator, Line, Params, Shape};
 
 /// One point.
 const PT: Scaled = 65_536;
@@ -61,7 +61,7 @@ fn params(points: i64) -> Params {
 }
 
 fn break_with(list: &[Node], params: &Params) -> Vec<Line> {
-    break_lines(list, params, None)
+    break_lines(list, params, Shape::default(), None)
 }
 
 fn line_count(list: &[Node], params: &Params) -> usize {
@@ -282,7 +282,7 @@ fn rule_success_hyphenation_inserts_a_discretionary() {
         ));
     }
     let p = params(100);
-    let lines = break_lines(&list, &p, Some(&h));
+    let lines = break_lines(&list, &p, Shape::default(), Some(&h));
     assert!(
         lines[0].hyphenated,
         "the first line ends at a discretionary"
@@ -307,7 +307,7 @@ fn rule_failure_hyphenation_inserts_a_discretionary_1() {
         Node::glyph(0, u32::from(b'a'), Dimensions::new(30 * PT, 0, 0)),
     ];
     let p = params(100);
-    let lines = break_lines(&list, &p, Some(&h));
+    let lines = break_lines(&list, &p, Shape::default(), Some(&h));
     assert_eq!(lines.len(), 1);
     assert!(!lines[0].hyphenated);
     assert!(lines[0].overfull);
@@ -377,7 +377,7 @@ fn the_last_line_keeps_its_fillskip_when_hyphenation_is_available() {
         }
     }
     let p = params(100);
-    let lines = break_lines(&list, &p, Some(&h));
+    let lines = break_lines(&list, &p, Shape::default(), Some(&h));
     let last = lines.last().expect("a line");
     assert!(
         last.nodes
@@ -459,7 +459,7 @@ fn rule_success_a_hyphen_inside_a_ligature_resets_the_word() {
         width,
         ..params(100)
     };
-    let lines = break_lines(&list, &p, Some(&h));
+    let lines = break_lines(&list, &p, Shape::default(), Some(&h));
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[0].hyphenated);
 
@@ -548,7 +548,7 @@ fn rule_failure_a_hyphen_inside_a_ligature_resets_the_word_1() {
         width: 1_000_000,
         ..params(100)
     };
-    let lines = break_lines(&list, &p, Some(&h));
+    let lines = break_lines(&list, &p, Shape::default(), Some(&h));
     // With no point to break at the word is set as it was, ligature and all.
     assert_eq!(lines.len(), 1);
     assert!(matches!(lines[0].nodes[1], Node::Ligature(_)));
