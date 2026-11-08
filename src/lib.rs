@@ -396,10 +396,15 @@ fn with_parfillskip(list: &[Node], fillskip: Glue) -> Vec<Node> {
 /// The first node of a line that starts just after break "from"
 /// (tex.web:17290).
 fn line_start(list: &[Node], from: Option<usize>) -> usize {
-    let mut i = match from {
-        Some(at) => at + 1,
-        None => 0,
+    // Only the beginning of a line that follows a break is pruned
+    // (tex.web:17296).  The paragraph's own first node is not: a paragraph
+    // that begins with glue keeps it, which is what `\@dottedtocline`'s
+    // `\hskip -\leftskip` and a `\leavevmode`-removed indent box leave
+    // behind.
+    let Some(at) = from else {
+        return 0;
     };
+    let mut i = at + 1;
     while i < list.len() && discardable(&list[i]) {
         i += 1;
     }
@@ -480,6 +485,14 @@ fn run_pass(
             };
             let mut seg = segment(from, brk.at, post, pre_sums[j]);
             seg.stretch[Order::Normal.index()] += extra_stretch;
+            // `\leftskip` and `\rightskip` are background glue
+            // (tex.web:16310): every line carries them, the first included,
+            // and the first carries `\parindent` on top of that as a real
+            // node.  Leaving them out makes a line look narrower than it is,
+            // so a paragraph inside a list or a table of contents breaks in
+            // the wrong place.
+            seg.add(glue_sums(&params.left_skip));
+            seg.add(glue_sums(&params.right_skip));
 
             // `\parshape` and `\hangindent` make the line width depend on the
             // line number (tex.web:16743).  TeX keeps that number on each
@@ -838,13 +851,14 @@ fn build_lines(list: &[Node], path: &[usize], params: &Params) -> Vec<Line> {
             nodes.push(node.clone());
         }
         // \rightskip takes the place of the glue the break removed, and
-        // \leftskip opens every line but the first (tex.web:17380).
+        // \leftskip opens every line, the first one too: \parindent is what
+        // only the first line gets (tex.web:17380, 17408).
         nodes.push(Node::glue(params.right_skip));
         // TeX compares the specification with zero_glue, and scan_glue hands
         // back zero_glue for anything whose three dimensions are zero, so a
         // zero \leftskip adds no node however it was written (tex.web:8529).
         let left = params.left_skip;
-        if from.is_some() && (left.width != 0 || left.stretch != 0 || left.shrink != 0) {
+        if left.width != 0 || left.stretch != 0 || left.shrink != 0 {
             nodes.insert(0, Node::glue(left));
         }
         let sums = list_sums(&nodes);

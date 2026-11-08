@@ -155,6 +155,60 @@ fn rule_failure_a_break_node_stays_in_the_line_1() {
     assert!(matches!(lines[0].nodes.last(), Some(Node::Glue(_))));
 }
 
+#[test]
+fn rule_success_a_line_carries_leftskip_and_rightskip() {
+    // Both skips are background glue (tex.web:16310): the first line carries
+    // them like any other, on top of whatever indent the caller put in.
+    let mut p = params(100);
+    p.left_skip = Glue::new(7 * PT, 0, 0);
+    p.right_skip = Glue::new(3 * PT, 0, 0);
+    let list = words(&[40, 40], glue(2, 0, 0));
+    let lines = break_with(&list, &p);
+    let line = &lines[0];
+    assert!(
+        matches!(line.nodes.first(), Some(Node::Glue(g)) if g.width == 7 * PT),
+        "{:?}",
+        line.nodes
+    );
+    assert!(
+        line.nodes
+            .iter()
+            .any(|n| matches!(n, Node::Glue(g) if g.width == 3 * PT)),
+        "{:?}",
+        line.nodes
+    );
+}
+
+#[test]
+fn rule_success_only_a_line_after_a_break_is_pruned() {
+    // A paragraph whose first node is glue keeps it: the pruning applies to
+    // the beginning of the *next* line only (tex.web:17296).
+    let mut list = vec![glue(-8, 0, 0)];
+    list.extend(words(&[10], glue(1, 0, 0)));
+    let lines = break_with(&list, &params(100));
+    assert!(
+        matches!(lines[0].nodes.first(), Some(Node::Glue(g)) if g.width == -8 * PT),
+        "{:?}",
+        lines[0].nodes
+    );
+}
+
+#[test]
+fn rule_failure_only_a_line_after_a_break_is_pruned_1() {
+    // After a forced break, the glue at the start of the next line is gone.
+    let mut list = words(&[10], glue(1, 0, 0));
+    list.push(Node::penalty(-10_000));
+    list.push(glue(8, 0, 0));
+    list.push(word(10));
+    let lines = break_with(&list, &params(100));
+    assert_eq!(lines.len(), 2);
+    assert!(
+        matches!(lines[1].nodes.first(), Some(Node::Glyph(_))),
+        "{:?}",
+        lines[1].nodes
+    );
+}
+
 // ----------------------------------------------------------------
 // Demerits
 // ----------------------------------------------------------------
