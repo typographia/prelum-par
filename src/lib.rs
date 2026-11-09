@@ -244,7 +244,7 @@ struct Break {
     forced: bool,
 }
 
-fn breaks_of(list: &[Node], hyphenate: bool) -> Vec<Break> {
+fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
     let mut breaks = Vec::new();
     for (i, node) in list.iter().enumerate() {
         match node {
@@ -279,20 +279,30 @@ fn breaks_of(list: &[Node], hyphenate: bool) -> Vec<Break> {
                     });
                 }
             }
-            Node::Discretionary(_) if hyphenate => breaks.push(Break {
+            // `try_break(ex_hyphen_penalty,hyphenated)` when the
+            // discretionary has no pre-break text and `hyphen_penalty`
+            // otherwise (tex.web:17130); both are penalties on the break, so
+            // they enter the demerits squared.
+            Node::Discretionary(d) if hyphenate => breaks.push(Break {
                 at: i,
-                penalty: 0,
+                penalty: if d.pre.is_empty() {
+                    params.ex_hyphen_penalty
+                } else {
+                    params.hyphen_penalty
+                },
                 flagged: true,
                 forced: false,
             }),
             _ => {}
         }
     }
-    // The paragraph always ends with a forced break (tex.web:17198).
+    // The paragraph always ends with a forced break, and TeX calls that
+    // break `hyphenated` (tex.web:17198): a hyphen at the end of the last
+    // line pays `\finalhyphendemerits`, not `\doublehyphendemerits`.
     breaks.push(Break {
         at: list.len(),
         penalty: EJECT_PENALTY,
-        flagged: false,
+        flagged: true,
         forced: true,
     });
     breaks
@@ -352,6 +362,8 @@ fn demerits(
     last: bool,
     prev_flagged: bool,
 ) -> i64 {
+    // The square, unless its absolute value is already large
+    // (tex.web:16900).
     let mut d = i64::from(params.line_penalty + b);
     d = if d.abs() >= 10_000 {
         100_000_000
@@ -422,7 +434,7 @@ fn run_pass(
     final_pass: bool,
     extra_stretch: i64,
 ) -> Option<Vec<usize>> {
-    let breaks = breaks_of(list, hyphenate);
+    let breaks = breaks_of(list, params, hyphenate);
     let n = list.len();
 
     // Prefix sums over the list, with a discretionary counted as its
@@ -464,6 +476,9 @@ fn run_pass(
         demerits: 0,
         prev: 0,
         prev_fit: DECENT,
+        // The breakpoint standing for the beginning of the paragraph is
+        // `unhyphenated` (tex.web:17032), so a hyphen at the end of the
+        // first line pays no double-hyphen demerits.
         flagged: false,
         line: 1,
     });

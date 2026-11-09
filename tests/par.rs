@@ -210,6 +210,55 @@ fn rule_failure_only_a_line_after_a_break_is_pruned_1() {
 }
 
 // ----------------------------------------------------------------
+// A break at a discretionary carries its penalty
+// ----------------------------------------------------------------
+
+/// A paragraph whose only breaks are two discretionaries: the first has no
+/// pre-break text, the second carries a hyphen.  Every line is infinitely
+/// stretchable, so both breaks cost no badness and the demerits decide.
+fn two_discretionaries(parameters: &Params) -> Vec<Line> {
+    let list = vec![
+        word(49),
+        Node::disc(Vec::new(), Vec::new(), Vec::new()),
+        word(49),
+        Node::disc(vec![word(1)], Vec::new(), Vec::new()),
+        word(49),
+    ];
+    break_with(&list, parameters)
+}
+
+fn stretchable(points: i64) -> Params {
+    let mut p = params(points);
+    // The first pass does not hyphenate, so the discretionaries are not
+    // breaks there.
+    p.pretolerance = -1;
+    p.tolerance = 10_000;
+    p.line_penalty = 0;
+    p.adj_demerits = 0;
+    p.double_hyphen_demerits = 0;
+    p.final_hyphen_demerits = 0;
+    p.right_skip = Glue::new(0, PT, 0).with_stretch_order(Order::Fil);
+    p
+}
+
+#[test]
+fn rule_success_a_break_at_a_discretionary_carries_its_penalty() {
+    // `try_break(ex_hyphen_penalty,hyphenated)` when the pre-break text is
+    // empty, `try_break(hyphen_penalty,hyphenated)` otherwise
+    // (tex.web:17130).  Making the first expensive must move the break to
+    // the second, and the other way round.
+    let mut p = stretchable(100);
+    p.ex_hyphen_penalty = 0;
+    p.hyphen_penalty = 10_000;
+    assert_eq!(glyphs(&two_discretionaries(&p)[0]), 1);
+
+    let mut p = stretchable(100);
+    p.ex_hyphen_penalty = 10_000;
+    p.hyphen_penalty = 0;
+    assert_eq!(glyphs(&two_discretionaries(&p)[0]), 3);
+}
+
+// ----------------------------------------------------------------
 // Demerits
 // ----------------------------------------------------------------
 
