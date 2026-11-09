@@ -9,7 +9,7 @@
 //! over all pairs of breakpoints: the delta nodes are a memory trick, and the
 //! chosen path is the same.
 
-use prelum_box::{badness, Dimensions, Glue, Node, Order, Scaled};
+use prelum_box::{badness, Dimensions, Glue, MathNode, Node, Order, Scaled};
 use prelum_font_tfm::{set_word, Piece, Tfm};
 use prelum_hyphen::Hyphenation;
 
@@ -226,9 +226,28 @@ fn list_sums(list: &[Node]) -> Sums {
 }
 
 /// Whether a node is discarded at the start of a line after a break
-/// (tex.web:17290).
+/// (tex.web:17290: glue, to-be-discarded kerns, maths boundaries, penalties).
+/// A leaders node is a glue node in TeX, so it goes with them.
 fn discardable(n: &Node) -> bool {
-    matches!(n, Node::Glue(_) | Node::Kern(_) | Node::Penalty(_))
+    matches!(
+        n,
+        Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_) | Node::Math(_)
+    )
+}
+
+/// Whether a break at the glue after this node is legal: TeX's
+/// `precedes_break` (tex.web:3109).  A `\mathon`/`\mathoff` is not a legal
+/// predecessor, nor is glue (leaders are glue), a kern or a penalty; a
+/// character is.
+fn precedes_break(n: &Node) -> bool {
+    !matches!(
+        n,
+        Node::Math(_)
+            | Node::Glue(_)
+            | Node::Leaders(_)
+            | Node::Kern(_)
+            | Node::Penalty(_)
+    )
 }
 
 /// A legal breakpoint.
@@ -246,11 +265,31 @@ struct Break {
 
 fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
     let mut breaks = Vec::new();
+    // `auto_breaking` starts out true, is turned off by `\mathon` and on
+    // again by `\mathoff` (tex.web:17084): no glue inside an inline formula
+    // is a legal breakpoint.
+    let mut auto_breaking = true;
     for (i, node) in list.iter().enumerate() {
         match node {
+            Node::Math(m) => {
+                // `math_node: begin auto_breaking := (subtype = after);
+                // kern_break; end` (tex.web:17084).  At `\mathoff` the
+                // following glue becomes a breakpoint at the math node
+                // itself, because `precedes_break` would refuse it.
+                auto_breaking = !m.before;
+                if auto_breaking && matches!(list.get(i + 1), Some(Node::Glue(_))) {
+                    breaks.push(Break {
+                        at: i,
+                        penalty: 0,
+                        flagged: false,
+                        forced: false,
+                    });
+                }
+            }
             Node::Glue(_) => {
-                // Legal unless the previous node was itself discardable.
-                if i == 0 || !discardable(&list[i - 1]) {
+                // Legal unless the previous node cannot be one: not after
+                // glue, a kern, a penalty or a formula's boundary.
+                if auto_breaking && (i == 0 || precedes_break(&list[i - 1])) {
                     breaks.push(Break {
                         at: i,
                         penalty: 0,
@@ -270,7 +309,9 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
                 }
             }
             Node::Kern(_) => {
-                if matches!(list.get(i + 1), Some(Node::Glue(_))) {
+                // `kern_break`: an explicit kern before glue is a breakpoint,
+                // but not inside a formula (tex.web:17061).
+                if auto_breaking && matches!(list.get(i + 1), Some(Node::Glue(_))) {
                     breaks.push(Break {
                         at: i,
                         penalty: 0,
@@ -416,6 +457,12 @@ fn line_start(list: &[Node], from: Option<usize>) -> usize {
     let Some(at) = from else {
         return 0;
     };
+    // A discretionary with post-break text opens the next line with it, and
+    // TeX skips the pruning for that line (`post_disc_break`, tex.web:17278,
+    // 17296).
+    if matches!(list.get(at), Some(Node::Discretionary(d)) if !d.post.is_empty()) {
+        return at + 1;
+    }
     let mut i = at + 1;
     while i < list.len() && discardable(&list[i]) {
         i += 1;
@@ -646,20 +693,52 @@ pub fn break_lines(
 
 /// "hyphenate" (tex.web:17558): put a discretionary at every hyphen point of
 /// every word.
+///
+/// At a glue the breaker hyphenates the word that follows it
+/// (`@<Try to hyphenate the following word@>`, tex.web:17075).  The
+/// paragraph's first word has no glue before it -- only the indent box --
+/// so the first word is set whole.  `auto_breaking` is false inside an
+/// inline formula (tex.web:17130), and TeX allows a normal kern and a
+/// whatsit between the glue and the first letter (tex.web:17570); our kern
+/// nodes carry no subtype, so every kern is taken as a normal one.
 fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
     let mut out = Vec::with_capacity(list.len());
     let mut i = 0;
+    let mut in_math = false;
     while i < list.len() {
-        if !is_letter_node(&list[i]) {
-            out.push(list[i].clone());
-            i += 1;
-            continue;
+        match &list[i] {
+            Node::Math(m) => {
+                in_math = m.before;
+                out.push(list[i].clone());
+                i += 1;
+            }
+            Node::Glue(_) if !in_math => {
+                out.push(list[i].clone());
+                i += 1;
+                while let Some(node) = list.get(i) {
+                    if matches!(
+                        node,
+                        Node::Kern(_) | Node::Special(_) | Node::Write(_) | Node::SavePos
+                    ) {
+                        out.push(node.clone());
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if list.get(i).is_some_and(is_letter_node) {
+                    let start = i;
+                    while i < list.len() && is_letter_node(&list[i]) {
+                        i += 1;
+                    }
+                    hyphenate_run(&list[start..i], h, &mut out);
+                }
+            }
+            node => {
+                out.push(node.clone());
+                i += 1;
+            }
         }
-        let start = i;
-        while i < list.len() && is_letter_node(&list[i]) {
-            i += 1;
-        }
-        hyphenate_run(&list[start..i], h, &mut out);
     }
     out
 }
@@ -861,9 +940,14 @@ fn build_lines(list: &[Node], path: &[usize], params: &Params) -> Vec<Line> {
         }
         // A break taken at a penalty keeps the penalty node, which sits
         // before the rightskip glue in the packed line.  A glue break drops
-        // the glue, and a discretionary replaces itself.
-        if let Some(node @ Node::Penalty(_)) = list.get(end) {
-            nodes.push(node.clone());
+        // the glue, and a discretionary replaces itself.  A break at a kern
+        // or a maths boundary keeps the node with its width zeroed
+        // (tex.web:17353: `width(q):=0`).
+        match list.get(end) {
+            Some(node @ Node::Penalty(_)) => nodes.push(node.clone()),
+            Some(Node::Kern(_)) => nodes.push(Node::kern(0)),
+            Some(Node::Math(m)) => nodes.push(Node::Math(MathNode { width: 0, ..*m })),
+            _ => {}
         }
         // \rightskip takes the place of the glue the break removed, and
         // \leftskip opens every line, the first one too: \parindent is what

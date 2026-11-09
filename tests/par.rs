@@ -4,7 +4,7 @@
 //! scaled points; one "point" here is a round number of them, so the badness
 //! arithmetic is easy to follow.
 
-use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
+use prelum_box::{Dimensions, Glue, MathNode, Node, Order, Scaled};
 use prelum_font_tfm::Tfm;
 use prelum_hyphen::Hyphenation;
 use prelum_par::{break_lines, Hyphenator, Line, Params, Shape};
@@ -617,7 +617,10 @@ fn rule_failure_a_hyphen_inside_a_ligature_resets_the_word_1() {
     };
     let ffi = tfm.char_info(0x0E).expect("ffi");
     let metrics = Metrics(tfm);
+    // The word follows a glue, so the hyphenation pass does look at it.
     let list = vec![
+        Node::glyph(1, u32::from(b'x'), Dimensions::new(200_000, 0, 0)),
+        Node::glue(Glue::new(0, 300_000, 0)),
         Node::glyph(1, u32::from(b'o'), dims_of(&metrics.0, b'o')),
         Node::ligature(
             1,
@@ -654,6 +657,103 @@ fn rule_failure_a_hyphen_inside_a_ligature_resets_the_word_1() {
     let lines = break_lines(&list, &p, Shape::default(), Some(&h));
     // With no point to break at the word is set as it was, ligature and all.
     assert_eq!(lines.len(), 1);
-    assert!(matches!(lines[0].nodes[1], Node::Ligature(_)));
+    assert!(matches!(lines[0].nodes[3], Node::Ligature(_)));
+    assert!(!lines[0].hyphenated);
+}
+
+// ----------------------------------------------------------------
+// HyphenationFollowsAGlue
+// ----------------------------------------------------------------
+
+/// Four 30 point `a`s: "aaaa", 120 wide, with a point after the second.
+fn aaaa_letters() -> Vec<Node> {
+    (0..4)
+        .map(|_| {
+            Node::glyph(
+                0,
+                u32::from(b'a'),
+                Dimensions::new(30 * PT, 0, 0),
+            )
+        })
+        .collect()
+}
+
+/// The width a line's nodes take.
+fn width(nodes: &[Node]) -> Scaled {
+    nodes.iter().map(|node| node.dims().width).sum()
+}
+
+#[test]
+fn rule_success_hyphenation_follows_a_glue() {
+    // The 20 point word and the 10 point glue leave 70 points; "aa-" is 60
+    // plus the 10 point hyphen, so the line is exactly 100 wide.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = vec![word(20), glue(10, 0, 0)];
+    list.extend(aaaa_letters());
+    let p = params(100);
+    let lines = break_lines(&list, &p, Shape::default(), Some(&h));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].hyphenated, "the word after the glue is broken");
+    assert_eq!(width(&lines[0].nodes), 100 * PT);
+}
+
+#[test]
+fn rule_failure_hyphenation_follows_a_glue_1() {
+    // The same word with no glue before it: TeX's hyphenate runs at a glue
+    // and reads the word after it (tex.web:17075), so the first word of a
+    // paragraph is set whole, overfull here.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let p = params(100);
+    let lines = break_lines(&aaaa_letters(), &p, Shape::default(), Some(&h));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].hyphenated);
+    assert!(lines[0].overfull, "120 points in a 100 point line");
+}
+
+// ----------------------------------------------------------------
+// AFormulaIsNotBrokenOrHyphenated
+// ----------------------------------------------------------------
+
+fn mathon() -> Node {
+    Node::Math(MathNode {
+        before: true,
+        width: 0,
+    })
+}
+
+fn mathoff() -> Node {
+    Node::Math(MathNode {
+        before: false,
+        width: 0,
+    })
+}
+
+#[test]
+fn rule_success_a_formula_is_not_broken_or_hyphenated() {
+    // Three 25 point words with 10 point glue: 95 wide, and each glue can
+    // take 10 more, so the line settles at badness 1.  The middle glue is
+    // inside the formula; were it a breakpoint the line would be 60 wide and
+    // 6400 bad.
+    let list = vec![
+        word(25),
+        glue(10, 10, 0),
+        mathon(),
+        word(25),
+        glue(10, 10, 0),
+        word(25),
+        mathoff(),
+        glue(10, 10, 0),
+        word(25),
+    ];
+    let p = params(100);
+    let lines = break_lines(&list, &p, Shape::default(), None);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(width(&lines[0].nodes), 95 * PT);
     assert!(!lines[0].hyphenated);
 }
