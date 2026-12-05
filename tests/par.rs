@@ -459,6 +459,27 @@ fn mathoff() -> Node {
 }
 
 #[test]
+fn rule_failure_a_formula_is_not_broken_or_hyphenated_1() {
+    // Without `\mathon`/`\mathoff` the glue between the words is a
+    // breakpoint, so a 45+10+45 line fits its 100 points exactly.  Inside a
+    // formula the same break would not be legal, which is what the rule
+    // above states; here it is, and the breaker takes it.
+    let list = vec![
+        word(45),
+        glue(10, 10, 0),
+        word(45),
+        glue(10, 10, 0),
+        word(45),
+        glue(10, 10, 0),
+        word(45),
+    ];
+    let p = params(100);
+    let lines = break_lines(&list, &p, Shape::default(), None);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(width(&lines[0].nodes), 100 * PT, "{lines:?}");
+}
+
+#[test]
 fn rule_success_a_formula_is_not_broken_or_hyphenated() {
     // Three 25 point words with 10 point glue: 95 wide, and each glue can
     // take 10 more, so the line settles at badness 1.  The middle glue is

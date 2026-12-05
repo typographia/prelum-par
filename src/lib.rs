@@ -25,6 +25,17 @@ pub trait FontMetrics {
     fn tfm(&self, font: u16) -> Option<&Tfm>;
 }
 
+/// Set a run of characters again, for a native word a hyphen breaks.
+///
+/// XeTeX splits a native word at a hyphen point and measures both halves
+/// again (xetex.web:21590-21600), which needs the shaper: the characters on
+/// either side of the break are not the glyphs that were there before it.
+#[cfg(feature = "hyphen")]
+pub trait Reshape {
+    /// Set `chars` in `font`, or None when the font cannot be set.
+    fn reshape(&self, font: u16, chars: &[u32]) -> Option<Node>;
+}
+
 /// The paragraph parameters "line_break" reads (tex.web:16054).
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
@@ -126,6 +137,8 @@ pub struct Hyphenator<'a> {
     /// Where the metrics come from, when a word may be re-set.  Without it a
     /// break is only ever put between two nodes, never inside a ligature.
     pub metrics: Option<&'a dyn FontMetrics>,
+    /// Where a native word is re-set after a break inside it.
+    pub reshape: Option<&'a dyn Reshape>,
 }
 
 /// The hyphenator's type when the `hyphen` feature is off.
@@ -885,17 +898,34 @@ fn hyphenate_words(
                     }
                 }
                 if list.get(i).is_some_and(is_letter_node) {
+                    // The word runs to the last letter, and a normal kern
+                    // between two letters is part of it (tex.web:17572).
+                    // Stopping at that kern hyphenates "appro" and leaves
+                    // "ximation" with no points at all -- which is exactly the
+                    // choice that made tutorial-map/007 break "Approximation"
+                    // after two letters.
                     let start = i;
-                    while i < list.len() && is_letter_node(&list[i]) {
-                        i += 1;
+                    let mut end = i;
+                    while end < list.len() {
+                        if is_letter_node(&list[end]) {
+                            end += 1;
+                        } else if matches!(list[end], Node::Kern(_))
+                            && end + 1 < list.len()
+                            && is_letter_node(&list[end + 1])
+                        {
+                            end += 1;
+                        } else {
+                            break;
+                        }
                     }
+                    i = end;
                     // Every node the run produces -- a hyphen, a re-set
                     // piece, or a character that stayed -- came from the
                     // whole word, so they all map to its range.
                     let before = out.len();
-                    hyphenate_run(&list[start..i], h, &mut out);
+                    hyphenate_run(&list[start..end], h, &mut out);
                     for _ in before..out.len() {
-                        ranges.push((start, i));
+                        ranges.push((start, end));
                     }
                 }
             }
@@ -913,7 +943,7 @@ fn hyphenate_words(
 /// characters.
 #[cfg(feature = "hyphen")]
 fn is_letter_node(node: &Node) -> bool {
-    matches!(node, Node::Glyph(_) | Node::Ligature(_))
+    matches!(node, Node::Glyph(_) | Node::Ligature(_) | Node::Word(_))
 }
 
 /// The letter a node stands for, or 0 when "\lccode" makes it no letter.
@@ -928,6 +958,23 @@ fn letter_of(node: &Node, lccode: &[u8; 256]) -> u8 {
             let mut letter = 0;
             for &c in &l.components {
                 let lc = lccode[usize::from(c)];
+                if lc == 0 {
+                    return 0;
+                }
+                if letter == 0 {
+                    letter = lc;
+                }
+            }
+            letter
+        }
+        // A native word is a letter when every character in it is one.
+        Node::Word(w) => {
+            let mut letter = 0;
+            for &c in &w.chars {
+                let Some(c) = usize::try_from(c).ok().filter(|c| *c < 256) else {
+                    return 0;
+                };
+                let lc = lccode[c];
                 if lc == 0 {
                     return 0;
                 }
@@ -952,10 +999,27 @@ fn hyphenate_run(run: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
             continue;
         }
         let start = i;
-        while i < run.len() && letter_of(&run[i], h.lccode) != 0 {
-            i += 1;
+        // A word is its letters and the normal kerns between them: TeX skips
+        // such a kern rather than ending the word at it (tex.web:17572,
+        // `(type(s)=kern_node)and(subtype(s)=normal) then goto continue`).
+        // Ending the word there hands the hyphenator a fragment -- "Comput"
+        // of "Computational" -- and the fragment's few points are the ones
+        // the breaker then has to choose from.
+        let mut end = i;
+        while end < run.len() {
+            if letter_of(&run[end], h.lccode) != 0 {
+                end += 1;
+            } else if matches!(run[end], Node::Kern(_))
+                && end + 1 < run.len()
+                && letter_of(&run[end + 1], h.lccode) != 0
+            {
+                end += 1;
+            } else {
+                break;
+            }
         }
-        hyphenate_word(&run[start..i], h, out);
+        hyphenate_word(&run[start..end], h, out);
+        i = end;
     }
 }
 
@@ -975,6 +1039,7 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
         match node {
             Node::Glyph(g) => chars.push(g.ch),
             Node::Ligature(l) => chars.extend(l.components.iter().map(|&c| u32::from(c))),
+            Node::Word(w) => chars.extend(w.chars.iter().copied()),
             _ => {}
         }
     }
@@ -993,6 +1058,16 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
         out.extend(nodes.iter().cloned());
         return;
     }
+    // A native word is one node, so a break inside it can only be made by
+    // setting its two halves again (xetex.web:21590).
+    if nodes.iter().any(|n| matches!(n, Node::Word(_))) {
+        if let Some(reset) = reset_native(nodes, &chars, &points, h) {
+            out.extend(reset);
+        } else {
+            out.extend(nodes.iter().cloned());
+        }
+        return;
+    }
     if nodes.iter().any(|n| matches!(n, Node::Ligature(_))) {
         if let Some(reset) = reset_word(nodes, &chars, &points, h) {
             out.extend(reset);
@@ -1006,6 +1081,36 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
         }
         out.push(node.clone());
     }
+}
+
+/// Set a native word again around its hyphens (xetex.web:21590).
+///
+/// A native word is one node, so the break has to split the character run
+/// and set both halves through the shaper.  Only a run that is a single Word
+/// can be handled this way; anything else is left as it was.
+#[cfg(feature = "hyphen")]
+fn reset_native(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) -> Option<Vec<Node>> {
+    let [Node::Word(word)] = nodes else {
+        return None;
+    };
+    let reshape = h.reshape?;
+    if word.chars != chars {
+        return None;
+    }
+    let font = word.font;
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    for &p in points {
+        let p = usize::from(p);
+        if p <= from || p > chars.len() {
+            continue;
+        }
+        out.push(reshape.reshape(font, &chars[from..p])?);
+        out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
+        from = p;
+    }
+    out.push(reshape.reshape(font, &chars[from..])?);
+    Some(out)
 }
 
 /// Set a word again around its hyphens (tex.web:17622).

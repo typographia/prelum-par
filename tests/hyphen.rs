@@ -7,9 +7,9 @@
 #![cfg(feature = "hyphen")]
 
 use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
-use prelum_font_tfm::Tfm;
+use prelum_font_tfm::{set_word, Piece, Tfm};
 use prelum_hyphen::Hyphenation;
-use prelum_par::{break_lines, break_paragraph, Hyphenator, Params, Shape};
+use prelum_par::{break_lines, break_paragraph, Hyphenator, Line, Params, Shape};
 
 /// One point.
 const PT: Scaled = 65_536;
@@ -50,6 +50,12 @@ fn params(points: i64) -> Params {
     }
 }
 
+
+/// Break with no hyphenator, the way the narrow-measure checks do.
+fn break_with(list: &[Node], params: &Params) -> Vec<Line> {
+    break_lines(list, params, Shape::default(), None)
+}
+
 // ----------------------------------------------------------------
 // Hyphenation
 // ----------------------------------------------------------------
@@ -72,6 +78,7 @@ fn hyphenator<'a>(table: &'a Hyphenation, lccode: &'a [u8; 256]) -> Hyphenator<'
         right: 1,
         hyphen: Node::glyph(0, b'-'.into(), hyphen),
         metrics: None,
+        reshape: None,
     }
 }
 
@@ -228,6 +235,7 @@ fn rule_success_a_hyphen_inside_a_ligature_resets_the_word() {
         right: 1,
         hyphen,
         metrics: Some(&metrics),
+        reshape: None,
     };
     // Wide enough for "fice" but not for "office": the only feasible break is
     // the one inside the ffi ligature, and the space before it supplies the
@@ -324,6 +332,7 @@ fn rule_failure_a_hyphen_inside_a_ligature_resets_the_word_1() {
         right: 1,
         hyphen,
         metrics: Some(&metrics),
+        reshape: None,
     };
     let p = Params {
         width: 1_000_000,
@@ -428,4 +437,131 @@ fn rule_failure_hyphenation_follows_a_glue_1() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(!lines[0].hyphenated);
     assert!(lines[0].overfull, "120 points in a 100 point line");
+}
+
+// ----------------------------------------------------------------
+// The narrow measure: cmr10 and plain's paragraph parameters
+// ----------------------------------------------------------------
+
+/// The nodes `set_word` makes of one word: glyphs, ligatures and kerns
+/// (tex.web:20230).  Three glyph nodes are not the word TeX sets: "fff" is
+/// the ff ligature plus an f and measures 8.88893pt, not 15pt, and "ggg" is
+/// 15.00005pt, not 16.66672pt.
+fn set(tfm: &Tfm, text: &str) -> Vec<Node> {
+    let chars: Vec<u32> = text.bytes().map(u32::from).collect();
+    set_word(tfm, &chars, true)
+        .into_iter()
+        .filter_map(|piece| match piece {
+            Piece::Glyph { ch, info } => Some(Node::glyph(
+                0,
+                ch,
+                Dimensions::new(info.width, info.height, info.depth),
+            )),
+            Piece::Ligature {
+                ch,
+                info,
+                components,
+                boundaries,
+            } => Some(Node::ligature(
+                0,
+                ch,
+                Dimensions::new(info.width, info.height, info.depth),
+                components,
+                boundaries,
+            )),
+            Piece::Kern(width) => Some(Node::kern(width)),
+            Piece::Missing(_) => None,
+        })
+        .collect()
+}
+
+/// A paragraph of `words` separated by cmr10's interword glue: fontdimen 2,
+/// 3 and 4, which are `\spaceskip`'s stand-ins (tex.web:20330).
+fn paragraph(tfm: &Tfm, words: &[&str]) -> Vec<Node> {
+    let gap = Node::glue(Glue::new(
+        tfm.param(1).expect("a space"),
+        tfm.param(2).expect("stretch"),
+        tfm.param(3).expect("shrink"),
+    ));
+    let mut list = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            list.push(gap.clone());
+        }
+        list.extend(set(tfm, word));
+    }
+    list
+}
+
+/// "aaa" through "nnn": the battery's words.
+const WORDS: [&str; 14] = [
+    "aaa", "bbb", "ccc", "ddd", "eee", "fff", "ggg", "hhh", "iii", "jjj", "kkk", "lll", "mmm",
+    "nnn",
+];
+
+#[test]
+fn the_narrow_measure_breaks_into_three_lines_like_tex() {
+    let Some(tfm) = cmr10() else { return };
+    // Real TeX: `\hsize=40pt`, "aaa bbb ccc ddd eee fff ggg", `\par`, then
+    // `\showthe\prevgraf` prints `> 3.` and the vbox is 30.94pt high.  Each
+    // of the first two lines is overfull: plain's tolerance rejects every
+    // feasible way to fit three words, so the last pass overfills them.
+    let list = paragraph(&tfm, &WORDS[..7]);
+    let lines = break_with(&list, &params(40));
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].overfull, "{lines:?}");
+}
+
+#[test]
+fn the_extra_line_is_initex_tolerance_not_a_breaker_rule() {
+    let Some(tfm) = cmr10() else { return };
+    let list = paragraph(&tfm, &WORDS[..7]);
+    // iniTeX leaves `\pretolerance` at zero and `\tolerance` at 10000
+    // (tex.web:5235); plain.tex is what lowers them to 100 and 200, and
+    // Interpreter::plain is what has to install those values.  Given the
+    // iniTeX set the same paragraph is four lines in real TeX too: the
+    // second pass accepts four loose lines and the last pass never runs.
+    let mut initex = params(40);
+    initex.pretolerance = 0;
+    initex.tolerance = 10_000;
+    initex.line_penalty = 0;
+    initex.hyphen_penalty = 0;
+    initex.ex_hyphen_penalty = 0;
+    initex.adj_demerits = 0;
+    initex.double_hyphen_demerits = 0;
+    initex.final_hyphen_demerits = 0;
+    assert_eq!(break_with(&list, &initex).len(), 4);
+    // plain.tex's values (what `params` carries) reject the four-line
+    // solution in the second pass, so the last pass may overfill a line.
+    assert_eq!(break_with(&list, &params(40)).len(), 3);
+}
+
+#[test]
+fn the_battery_agrees_with_tex() {
+    let Some(tfm) = cmr10() else { return };
+    // `\showthe\prevgraf` from real tex at plain's parameters, for the
+    // widths where the last pass decides: a three-word line at 40 or 50
+    // points cannot stretch, only shrink, and its badness sits on either
+    // side of plain's tolerance.
+    for (hsize, n, expected) in [
+        (40_i64, 4_usize, 2_usize),
+        (40, 6, 2),
+        (40, 7, 3),
+        (40, 9, 3),
+        (40, 10, 4),
+        (50, 7, 2),
+        (50, 10, 3),
+        (60, 9, 3),
+        (80, 7, 2),
+        (80, 11, 2),
+        (120, 7, 1),
+        (120, 8, 2),
+    ] {
+        let list = paragraph(&tfm, &WORDS[..n]);
+        assert_eq!(
+            break_with(&list, &params(hsize)).len(),
+            expected,
+            "\\hsize={hsize}pt, {n} words"
+        );
+    }
 }
