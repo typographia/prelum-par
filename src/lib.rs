@@ -23,6 +23,11 @@ use prelum_hyphen::Hyphenation;
 pub trait FontMetrics {
     /// The TFM of a font id, if the font has metrics.
     fn tfm(&self, font: u16) -> Option<&Tfm>;
+
+    /// The font's `\hyphenchar`: the character a hyphen break inserts, or
+    /// None when it is negative or above 255, which forbids hyphenation in
+    /// that font (tex.web:17558).
+    fn hyphen_char(&self, font: u16) -> Option<u32>;
 }
 
 /// Set a run of characters again, for a native word a hyphen breaks.
@@ -1325,18 +1330,62 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
         out.extend(nodes.iter().cloned());
         return;
     }
+    // TeX inserts the hyphen of the word's own font, not the paragraph's
+    // (tex.web:17558, `hyf_char:=hyphen_char[hf]`).
+    let font = nodes.iter().find_map(|node| match node {
+        Node::Glyph(g) => Some(g.font),
+        Node::Ligature(l) => Some(l.font),
+        Node::Word(w) => Some(w.font),
+        _ => None,
+    });
+    let hyphen = match (font, h.metrics) {
+        (Some(font), Some(metrics)) => match metrics.hyphen_char(font) {
+            Some(ch) => match metrics
+                .tfm(font)
+                .and_then(|tfm| u16::try_from(ch).ok().and_then(|c| tfm.char_info(c)))
+            {
+                Some(info) => Node::glyph(
+                    font,
+                    ch,
+                    Dimensions::new(info.width, info.height, info.depth),
+                ),
+                None => {
+                    out.extend(nodes.iter().cloned());
+                    return;
+                }
+            },
+            // The font forbids hyphenation: \hyphenchar is negative.
+            None => {
+                out.extend(nodes.iter().cloned());
+                return;
+            }
+        },
+        _ => h.hyphen.clone(),
+    };
     // A native word is one node, so a break inside it can only be made by
     // setting its two halves again (xetex.web:21590).
     if nodes.iter().any(|n| matches!(n, Node::Word(_))) {
-        if let Some(reset) = reset_native(nodes, &chars, &points, h) {
+        if let Some(reset) = reset_native(nodes, &chars, &points, h, &hyphen) {
             out.extend(reset);
         } else {
             out.extend(nodes.iter().cloned());
         }
         return;
     }
+    // TeX deletes a hyphenated word and sets it again around each point, so
+    // a discretionary replaces the lig/kern cut it sits in and the unbroken
+    // word keeps every ligature and kern that crosses the point
+    // (tex.web:17787, `reconstitute`).
+    if let (Some(metrics), Some(font)) = (h.metrics, font) {
+        if let Some(tfm) = metrics.tfm(font) {
+            if let Some(reset) = reconstituted(tfm, font, &chars, &points, &hyphen) {
+                out.extend(reset);
+                return;
+            }
+        }
+    }
     if nodes.iter().any(|n| matches!(n, Node::Ligature(_))) {
-        if let Some(reset) = reset_word(nodes, &chars, &points, h) {
+        if let Some(reset) = reset_word(nodes, &chars, &points, h, &hyphen) {
             out.extend(reset);
             return;
         }
@@ -1350,11 +1399,112 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
     for (k, node) in nodes.iter().enumerate() {
         let at = starts[k] as u8;
         if k > 0 && points.contains(&at) && inserted != Some(at) {
-            out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
+            out.push(Node::disc(vec![hyphen.clone()], Vec::new(), Vec::new()));
             inserted = Some(at);
         }
         out.push(node.clone());
     }
+}
+
+/// A cut of a word: the characters one run of the lig/kern program
+/// translates without stopping, and the nodes it produced.
+#[cfg(feature = "hyphen")]
+struct Cut {
+    start: usize,
+    end: usize,
+    major: Vec<Piece>,
+}
+
+/// Rebuild a word around its hyphen points the way TeX's `reconstitute`
+/// does (tex.web:17787): a discretionary replaces the cut it sits in, so
+/// the unbroken word keeps the ligatures and kerns that cross the point.
+///
+/// A point at the end of a cut whose last node is not a kern lies after the
+/// cut (`pre` is the hyphen alone); every other point lies before the cut's
+/// nodes, with `pre` the cut's characters up to the point and a hyphen, and
+/// `post` the characters after the point, set again.
+#[cfg(feature = "hyphen")]
+fn reconstituted(
+    tfm: &Tfm,
+    font: u16,
+    chars: &[u32],
+    points: &[u8],
+    hyphen: &Node,
+) -> Option<Vec<Node>> {
+    let Node::Glyph(glyph) = hyphen else {
+        return None;
+    };
+    let hchar = glyph.ch;
+    // The ligature program records components in a byte.
+    if hchar > u32::from(u8::MAX) {
+        return None;
+    }
+    let major = set_word(tfm, chars, false);
+    let mut cuts: Vec<Cut> = Vec::new();
+    let mut at = 0usize;
+    for piece in major {
+        match &piece {
+            Piece::Glyph { .. } | Piece::Missing(_) => {
+                cuts.push(Cut {
+                    start: at,
+                    end: at,
+                    major: vec![piece],
+                });
+                at += 1;
+            }
+            Piece::Ligature { components, .. } => {
+                let width = components.len().max(1);
+                cuts.push(Cut {
+                    start: at,
+                    end: at + width - 1,
+                    major: vec![piece],
+                });
+                at += width;
+            }
+            // The kern ends the cut of the character before it.
+            Piece::Kern(_) => cuts.last_mut()?.major.push(piece),
+        }
+    }
+    if at != chars.len() {
+        return None;
+    }
+    // A break after letter p - 1 belongs to the cut that contains it.
+    let mut breaks: Vec<Vec<usize>> = vec![Vec::new(); cuts.len()];
+    for &point in points {
+        let after = usize::from(point).checked_sub(1)?;
+        let cut = cuts
+            .iter()
+            .position(|cut| cut.start <= after && after <= cut.end)?;
+        breaks[cut].push(after);
+    }
+    let mut out = Vec::new();
+    for (cut, at) in cuts.iter().zip(&breaks) {
+        let Some(&first) = at.first() else {
+            out.extend(pieces(cut.major.clone(), font));
+            continue;
+        };
+        // A second hyphen strictly inside the same cut would need TeX's
+        // chained post-break lists; leave that to the fallback.  A second
+        // hyphen at the cut's end is an ordinary hyphen after the cut.
+        if at[1..].iter().any(|&after| after < cut.end) {
+            return None;
+        }
+        let before = first < cut.end || matches!(cut.major.last(), Some(Piece::Kern(_)));
+        if before {
+            let mut left = chars[cut.start..=first].to_vec();
+            left.push(hchar);
+            let pre = pieces(set_word(tfm, &left, false), font);
+            let post = pieces(set_word(tfm, &chars[first + 1..=cut.end], false), font);
+            out.push(Node::disc(pre, post, pieces(cut.major.clone(), font)));
+        } else {
+            out.extend(pieces(cut.major.clone(), font));
+        }
+        for &after in &at[usize::from(before)..] {
+            let _ = after;
+            out.push(Node::disc(vec![hyphen.clone()], Vec::new(), Vec::new()));
+        }
+    }
+    Some(out)
 }
 
 /// Set a native word again around its hyphens (xetex.web:21590).
@@ -1363,7 +1513,13 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
 /// and set both halves through the shaper.  Only a run that is a single Word
 /// can be handled this way; anything else is left as it was.
 #[cfg(feature = "hyphen")]
-fn reset_native(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) -> Option<Vec<Node>> {
+fn reset_native(
+    nodes: &[Node],
+    chars: &[u32],
+    points: &[u8],
+    h: &Hyphenator,
+    hyphen: &Node,
+) -> Option<Vec<Node>> {
     let [Node::Word(word)] = nodes else {
         return None;
     };
@@ -1380,7 +1536,7 @@ fn reset_native(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) ->
             continue;
         }
         out.push(reshape.reshape(font, &chars[from..p])?);
-        out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
+        out.push(Node::disc(vec![hyphen.clone()], Vec::new(), Vec::new()));
         from = p;
     }
     out.push(reshape.reshape(font, &chars[from..])?);
@@ -1392,7 +1548,13 @@ fn reset_native(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) ->
 /// The pieces between two hyphens are set by the same ligature program that
 /// set the word, so "difficult" becomes dif-ficult and not dif-fi-cult.
 #[cfg(feature = "hyphen")]
-fn reset_word(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) -> Option<Vec<Node>> {
+fn reset_word(
+    nodes: &[Node],
+    chars: &[u32],
+    points: &[u8],
+    h: &Hyphenator,
+    hyphen: &Node,
+) -> Option<Vec<Node>> {
     let metrics = h.metrics?;
     let font = match nodes.first()? {
         Node::Glyph(g) => g.font,
@@ -1425,7 +1587,7 @@ fn reset_word(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) -> O
             set_word(tfm, &chars[from..p], boundary && from == 0),
             font,
         ));
-        out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
+        out.push(Node::disc(vec![hyphen.clone()], Vec::new(), Vec::new()));
         from = p;
     }
     out.extend(pieces(

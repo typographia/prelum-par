@@ -181,6 +181,10 @@ impl prelum_par::FontMetrics for Metrics {
     fn tfm(&self, _font: u16) -> Option<&Tfm> {
         Some(&self.0)
     }
+
+    fn hyphen_char(&self, _font: u16) -> Option<u32> {
+        Some(u32::from(b'-'))
+    }
 }
 
 fn cmr10() -> Option<Tfm> {
