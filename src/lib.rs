@@ -10,13 +10,16 @@
 //! chosen path is the same.
 
 use prelum_box::{badness, Dimensions, Glue, MathNode, Node, Order, Scaled};
+#[cfg(feature = "hyphen")]
 use prelum_font_tfm::{set_word, Piece, Tfm};
+#[cfg(feature = "hyphen")]
 use prelum_hyphen::Hyphenation;
 
 /// The metrics the hyphenation pass reads when it has to re-set a word.
 ///
 /// A break inside a ligature makes TeX delete the word's nodes and set them
 /// again around the hyphen (tex.web:17622), which needs the lig/kern program.
+#[cfg(feature = "hyphen")]
 pub trait FontMetrics {
     /// The TFM of a font id, if the font has metrics.
     fn tfm(&self, font: u16) -> Option<&Tfm>;
@@ -106,6 +109,7 @@ impl Shape<'_> {
 
 /// What "hyphenate" needs to find the hyphen points of a word
 /// (tex.web:17558).
+#[cfg(feature = "hyphen")]
 #[derive(Clone)]
 pub struct Hyphenator<'a> {
     /// The pattern tables, filled by "\patterns" and "\hyphenation".
@@ -122,6 +126,17 @@ pub struct Hyphenator<'a> {
     /// Where the metrics come from, when a word may be re-set.  Without it a
     /// break is only ever put between two nodes, never inside a ligature.
     pub metrics: Option<&'a dyn FontMetrics>,
+}
+
+/// The hyphenator's type when the `hyphen` feature is off.
+///
+/// Uninhabited, so `Option<&Hyphenator>` and the `break_lines` signature
+/// stay what they are and every call site passes `None`; no value can name
+/// a hyphenator that does not exist in this build.
+#[cfg(not(feature = "hyphen"))]
+pub enum Hyphenator<'a> {
+    #[doc(hidden)]
+    Never(core::convert::Infallible, core::marker::PhantomData<&'a ()>),
 }
 
 /// One line, with what the rest of the paragraph builder needs to know.
@@ -666,7 +681,13 @@ pub fn break_lines(
     }
     // Hyphenation inserts a discretionary at every hyphen point of every
     // word, once, before the second pass looks for breaks.
+    #[cfg(feature = "hyphen")]
     let hyphenated = hyphenator.map(|h| hyphenate_words(&plain, h));
+    #[cfg(not(feature = "hyphen"))]
+    let hyphenated: Option<Vec<Node>> = {
+        let _ = hyphenator;
+        None
+    };
     let broken = hyphenated.as_deref().unwrap_or(&plain);
     if path.is_none() {
         source = broken;
@@ -701,6 +722,7 @@ pub fn break_lines(
 /// inline formula (tex.web:17130), and TeX allows a normal kern and a
 /// whatsit between the glue and the first letter (tex.web:17570); our kern
 /// nodes carry no subtype, so every kern is taken as a normal one.
+#[cfg(feature = "hyphen")]
 fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
     let mut out = Vec::with_capacity(list.len());
     let mut i = 0;
@@ -745,6 +767,7 @@ fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
 
 /// Whether a node can be part of a word: a character, or a ligature made of
 /// characters.
+#[cfg(feature = "hyphen")]
 fn is_letter_node(node: &Node) -> bool {
     matches!(node, Node::Glyph(_) | Node::Ligature(_))
 }
@@ -753,6 +776,7 @@ fn is_letter_node(node: &Node) -> bool {
 ///
 /// A ligature is a letter when every character it replaced is one
 /// (tex.web:17622).
+#[cfg(feature = "hyphen")]
 fn letter_of(node: &Node, lccode: &[u8; 256]) -> u8 {
     match node {
         Node::Glyph(g) if g.ch < 256 => lccode[g.ch as usize],
@@ -774,6 +798,7 @@ fn letter_of(node: &Node, lccode: &[u8; 256]) -> u8 {
 }
 
 /// Hyphenate the maximal runs of letters inside one run of nodes.
+#[cfg(feature = "hyphen")]
 fn hyphenate_run(run: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
     let mut i = 0;
     while i < run.len() {
@@ -797,6 +822,7 @@ fn hyphenate_run(run: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
 /// to be set again around the hyphen, because a ligature that is broken is
 /// not the same glyphs on both sides (tex.web:17622); otherwise the nodes are
 /// kept and the hyphens go between them.
+#[cfg(feature = "hyphen")]
 fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
     let mut chars: Vec<u32> = Vec::new();
     let mut starts: Vec<usize> = Vec::with_capacity(nodes.len());
@@ -842,6 +868,7 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
 ///
 /// The pieces between two hyphens are set by the same ligature program that
 /// set the word, so "difficult" becomes dif-ficult and not dif-fi-cult.
+#[cfg(feature = "hyphen")]
 fn reset_word(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) -> Option<Vec<Node>> {
     let metrics = h.metrics?;
     let font = match nodes.first()? {
@@ -886,6 +913,7 @@ fn reset_word(nodes: &[Node], chars: &[u32], points: &[u8], h: &Hyphenator) -> O
 }
 
 /// The nodes a word-setting result becomes.
+#[cfg(feature = "hyphen")]
 fn pieces(pieces: Vec<Piece>, font: u16) -> Vec<Node> {
     pieces
         .into_iter()

@@ -7,10 +7,20 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# The breaker itself needs nothing but prelum-box.  Hyphenation (pattern
+# tables, TFM re-setting, XeTeX reshaping) is optional; without it
+# `break_lines(..., None)` compiles and behaves identically, and a host can
+# insert its own `Node::Discretionary`/`Node::Penalty` first.
+default = ["hyphen"]
+hyphen = ["dep:prelum-hyphen", "dep:prelum-font-tfm"]
+
 [dependencies]
-prelum-box = { path = "../prelum-box" }
-prelum-font-tfm = { path = "../prelum-font-tfm" }
-prelum-hyphen = { path = "../prelum-hyphen" }
+# The box model without its TeX-token whatsits (prelum-box #1): the breaker
+# never constructs them, so a KP-only host does not link the tokenizer.
+prelum-box = { path = "../prelum-box", default-features = false }
+prelum-font-tfm = { path = "../prelum-font-tfm", optional = true }
+prelum-hyphen = { path = "../prelum-hyphen", optional = true }
 
 [lints]
 workspace = true
