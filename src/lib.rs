@@ -785,7 +785,12 @@ fn run_pass(
         let mut here: [Option<State>; 4] = [None; 4];
         let mut any = false;
         let mut dead = Vec::new();
-        let single = active.len() == 1;
+        // TeX walks the active list and deletes nodes as it goes; its
+        // "do not lose touch with the breaks already found" rule fires for
+        // the node that is both first and last of the survivors
+        // (tex.web:16769: `link(r)=last_active` and `prev_r=active`).
+        let last_active = active.last().copied();
+        let mut survivor_before = false;
 
         for &a in &active {
             // "a" indexes states; the line starts after that break's node.
@@ -826,7 +831,7 @@ fn run_pass(
             // worse (tex.web:16769).
             let mut artificial = false;
             if base_b > INF_BAD || brk.forced {
-                if final_pass && !any && single {
+                if final_pass && !any && Some(a) == last_active && !survivor_before {
                     // Do not lose touch with the breaks already found.
                     artificial = true;
                 } else if base_b > threshold {
@@ -837,6 +842,7 @@ fn run_pass(
             } else if base_b > threshold
                 && !(do_last_line_fit && brk.at == n && shortfall > 0 && seg.infinite())
             {
+                survivor_before = true;
                 continue;
             }
 
