@@ -246,7 +246,15 @@ fn list_sums(list: &[Node]) -> Sums {
 fn discardable(n: &Node) -> bool {
     matches!(
         n,
-        Node::Glue(_) | Node::Leaders(_) | Node::Kern(_) | Node::Penalty(_) | Node::Math(_)
+        Node::Glue(_)
+            | Node::Leaders(_)
+            | Node::Kern(_)
+            | Node::Penalty(_)
+            | Node::Math(_)
+            // A host's tag is a marker, not material: at the head of a line
+            // it is pruned with the glue it sits in, like a whatsit's
+            // neighbours, and it must not stop the pruning.
+            | Node::Tag(_)
     )
 }
 
@@ -263,6 +271,16 @@ fn precedes_break(n: &Node) -> bool {
             | Node::Kern(_)
             | Node::Penalty(_)
     )
+}
+
+/// Whether the next non-tag node after `i` is glue.  A tag is transparent
+/// to the kern and formula lookahead for the same reason it is transparent
+/// to `precedes_break`: it must not change where the paragraph breaks.
+fn glue_follows(list: &[Node], i: usize) -> bool {
+    list[i + 1..]
+        .iter()
+        .find(|node| !matches!(node, Node::Tag(_)))
+        .is_some_and(|node| matches!(node, Node::Glue(_)))
 }
 
 /// A legal breakpoint.
@@ -292,7 +310,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Breakpoint>
                 // following glue becomes a breakpoint at the math node
                 // itself, because `precedes_break` would refuse it.
                 auto_breaking = !m.before;
-                if auto_breaking && matches!(list.get(i + 1), Some(Node::Glue(_))) {
+                if auto_breaking && glue_follows(list, i) {
                     breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
@@ -303,8 +321,16 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Breakpoint>
             }
             Node::Glue(_) => {
                 // Legal unless the previous node cannot be one: not after
-                // glue, a kern, a penalty or a formula's boundary.
-                if auto_breaking && (i == 0 || precedes_break(&list[i - 1])) {
+                // glue, a kern, a penalty or a formula's boundary.  A host's
+                // tag is transparent here: the glue behaves as if the tag
+                // were not in the list.
+                let previous = list[..i]
+                    .iter()
+                    .rev()
+                    .find(|node| !matches!(node, Node::Tag(_)));
+                // All-tags-before (or nothing before) is the paragraph's
+                // first glue, which is a breakpoint on its own.
+                if auto_breaking && previous.map_or(i == 0, precedes_break) {
                     breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
@@ -326,7 +352,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Breakpoint>
             Node::Kern(_) => {
                 // `kern_break`: an explicit kern before glue is a breakpoint,
                 // but not inside a formula (tex.web:17061).
-                if auto_breaking && matches!(list.get(i + 1), Some(Node::Glue(_))) {
+                if auto_breaking && glue_follows(list, i) {
                     breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
@@ -845,7 +871,11 @@ fn hyphenate_words(
                 while let Some(node) = list.get(i) {
                     if matches!(
                         node,
-                        Node::Kern(_) | Node::Special(_) | Node::Write(_) | Node::SavePos
+                        Node::Kern(_)
+                            | Node::Special(_)
+                            | Node::Write(_)
+                            | Node::SavePos
+                            | Node::Tag(_)
                     ) {
                         out.push(node.clone());
                         ranges.push((i, i + 1));

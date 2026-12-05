@@ -5,7 +5,7 @@
 //! arithmetic is easy to follow.
 
 use prelum_box::{Dimensions, Glue, MathNode, Node, Order, Scaled};
-use prelum_par::{break_lines, break_paragraph, Line, Params, Shape};
+use prelum_par::{break_lines, break_paragraph, BrokenParagraph, Line, Params, Shape};
 
 /// One point.
 const PT: Scaled = 65_536;
@@ -395,7 +395,7 @@ fn a_plan_names_the_forced_end_of_the_paragraph() {
 fn the_plan_maps_the_parfillskip_sentinel_and_a_replaced_tail() {
     // The input ends with glue: with_parfillskip turns that node into the
     // INF penalty and appends only the fillskip.
-    let list = words(&[30, 30], glue(0, 100, 0));
+    let list = vec![word(30), glue(0, 100, 0)];
     let input_len = list.len();
     let plan = break_paragraph(&list, &params(100), Shape::default(), None);
     assert_eq!(plan.nodes.len(), input_len + 1);
@@ -426,8 +426,9 @@ fn an_empty_paragraph_is_one_empty_line() {
 
 #[test]
 fn a_line_range_keeps_the_last_lines_parfillskip() {
-    let list = words(&[30, 30, 30], glue(0, 100, 0));
+    let list = words(&[40, 40, 40], glue(0, 100, 0));
     let plan = break_paragraph(&list, &params(100), Shape::default(), None);
+    assert_eq!(plan.breaks.len(), 2, "{:?}", plan.breaks);
     let previous = plan.breaks.get(plan.breaks.len() - 2);
     let last = plan.breaks.last().expect("a break");
     let range = plan.line_node_range(previous, last);
@@ -479,4 +480,133 @@ fn rule_success_a_formula_is_not_broken_or_hyphenated() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(width(&lines[0].nodes), 95 * PT);
     assert!(!lines[0].hyphenated);
+}
+
+#[test]
+fn a_tag_does_not_change_where_the_paragraph_breaks() {
+    let plan = |tagged: bool| {
+        // Two 40-point words and their glue make the first line 80 wide;
+        // the second line is the last word.  Tags around the second glue
+        // must leave the breaks where they were.
+        let mut list = vec![word(40), glue(0, 100, 0), word(40)];
+        if tagged {
+            list.push(Node::Tag(1));
+        }
+        list.push(glue(0, 100, 0));
+        if tagged {
+            list.push(Node::Tag(2));
+        }
+        list.push(word(40));
+        break_paragraph(&list, &params(100), Shape::default(), None)
+    };
+    let plain = plan(false);
+    let tagged = plan(true);
+    assert_eq!(
+        plain.breaks.len(),
+        tagged.breaks.len(),
+        "a tag creates no breakpoint"
+    );
+    assert_eq!(plain.breaks.len(), 2, "one line break and the end");
+    assert_eq!(plain.breaks[0].at, 3, "the second glue");
+    assert_eq!(tagged.breaks[0].at, 4, "the same glue, one tag later");
+    let widths = |p: &BrokenParagraph| -> Vec<Scaled> {
+        p.breaks
+            .iter()
+            .enumerate()
+            .map(|(i, current)| {
+                let previous = if i == 0 { None } else { Some(&p.breaks[i - 1]) };
+                p.line_node_range(previous, current)
+                    .map(|j| p.nodes[j].dims().width)
+                    .sum()
+            })
+            .collect()
+    };
+    assert_eq!(widths(&plain), widths(&tagged), "the same line material");
+}
+
+#[test]
+fn a_tag_between_a_kern_and_a_glue_keeps_the_kern_breakpoint() {
+    // The tag is transparent to the lookahead: the kern is still a legal
+    // breakpoint before the glue.
+    // The glue after the kern is not a legal breakpoint by itself, so the
+    // break is the kern -- and a tag between them must not take it away.
+    let plain = vec![
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::kern(5 * PT),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let tagged = vec![
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::kern(5 * PT),
+        Node::Tag(8),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let a = break_paragraph(&plain, &params(100), Shape::default(), None);
+    let b = break_paragraph(&tagged, &params(100), Shape::default(), None);
+    assert_eq!(a.breaks.len(), 2, "the kern and the end");
+    assert_eq!(b.breaks.len(), 2);
+    assert_eq!(a.breaks[0].at, 3, "the kern");
+    assert_eq!(b.breaks[0].at, 3, "the kern, unchanged by the tag after it");
+}
+
+#[test]
+fn equal_glyphs_keep_their_tags_on_the_right_lines() {
+    // Every word is the same glyph, so the tags are the only identity; a
+    // tag between two words belongs to the line its neighbours are on.
+    let list = vec![
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::Tag(1),
+        glue(0, 100, 0),
+        word(40),
+        Node::Tag(2),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let plan = break_paragraph(&list, &params(100), Shape::default(), None);
+    assert_eq!(plan.breaks.len(), 2, "two lines: {:?}", plan.breaks);
+    let mut seen = Vec::new();
+    for (line, current) in plan.breaks.iter().enumerate() {
+        let previous = if line == 0 { None } else { Some(&plan.breaks[line - 1]) };
+        let range = plan.line_node_range(previous, current);
+        for (i, node) in plan.nodes.iter().enumerate() {
+            if let Node::Tag(id) = node {
+                if range.contains(&i) {
+                    seen.push((*id, line));
+                }
+            }
+        }
+    }
+    assert_eq!(seen, vec![(1, 0), (2, 1)], "each tag on its own line");
+}
+
+#[test]
+fn a_tag_at_the_start_does_not_change_the_paragraph() {
+    // The leading glue is the paragraph's first node; a tag before it must
+    // leave the breaks and the line material as they were.
+    let plain = vec![glue(0, 100, 0), word(40), glue(0, 100, 0), word(40)];
+    let tagged = vec![
+        Node::Tag(1),
+        glue(0, 100, 0),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let a = break_lines(&plain, &params(100), Shape::default(), None);
+    let b = break_lines(&tagged, &params(100), Shape::default(), None);
+    assert_eq!(a.len(), b.len());
+    let widths = |lines: &[Line]| -> Vec<Scaled> {
+        lines
+            .iter()
+            .map(|line| line.nodes.iter().map(|node| node.dims().width).sum())
+            .collect()
+    };
+    assert_eq!(widths(&a), widths(&b));
 }
