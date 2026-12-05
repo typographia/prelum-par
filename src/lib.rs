@@ -65,6 +65,10 @@ pub struct Params {
     pub final_hyphen_demerits: i32,
     /// \emergencystretch, added to every line in the last pass.
     pub emergency_stretch: Scaled,
+    /// \lastlinefit: how much of the previous line's adjustment the last
+    /// line inherits, in thousandths (etex.ch:6103).  Zero turns the
+    /// algorithm off.
+    pub last_line_fit: i32,
 }
 
 /// The width and the indent of each line: `\parshape`, `\hangindent`, or
@@ -445,6 +449,11 @@ struct State {
     /// it on the active node (tex.web:16704); `\parshape` and `\hangindent`
     /// read it to decide how wide the next line is.
     line: i32,
+    /// e-TeX's `active_short`: the shortfall of the line that ended here
+    /// (etex.ch:6094).  Only `\lastlinefit` reads it.
+    short: i64,
+    /// e-TeX's `active_glue`: the stretch or shrink of that line.
+    glue: i64,
 }
 
 /// The demerits of one line (tex.web:16900).
@@ -526,6 +535,171 @@ fn line_start(list: &[Node], from: Option<usize>) -> usize {
 
 /// Run one pass of "line_break".  Returns the node indices of the chosen
 /// breaks, or None when the pass finds no feasible line sequence.
+/// "max_dimen" (tex.web:8495).
+const MAX_DIMEN: i64 = (1 << 30) - 1;
+
+/// e-TeX's "fract" (etex.ch:5294): the integer nearest to `x*n/d`, or None
+/// when it would exceed `max_answer` -- TeX's `arith_error`.
+///
+/// TeX simulates double precision because a scaled product can overflow a
+/// 32-bit `integer`; `i128` holds the product exactly, so this computes the
+/// same quotient without the bit loop.
+fn fract(x: i64, n: i64, d: i64, max_answer: i64) -> Option<i64> {
+    if d == 0 {
+        return None;
+    }
+    let mut negative = false;
+    let d = if d < 0 {
+        negative = true;
+        -d
+    } else {
+        d
+    };
+    let x = if x < 0 {
+        negative = !negative;
+        -x
+    } else if x == 0 {
+        return Some(0);
+    } else {
+        x
+    };
+    let n = if n < 0 {
+        negative = !negative;
+        -n
+    } else {
+        n
+    };
+    let whole = n / d;
+    if whole > max_answer / x {
+        return None;
+    }
+    let mut answer = whole * x;
+    let mut n = n - whole * d;
+    if n == 0 {
+        return Some(if negative { -answer } else { answer });
+    }
+    let rest = x / d;
+    if rest > (max_answer - answer) / n {
+        return None;
+    }
+    answer += rest * n;
+    let mut x = x - rest * d;
+    if x == 0 {
+        return Some(if negative { -answer } else { answer });
+    }
+    if x < n {
+        core::mem::swap(&mut x, &mut n);
+    }
+    // floor(x*n/d + 1/2), all operands positive.
+    let fraction =
+        (2 * i128::from(x) * i128::from(n) + i128::from(d)) / (2 * i128::from(d));
+    let fraction = i64::try_from(fraction).ok()?;
+    if fraction > max_answer - answer {
+        return None;
+    }
+    answer += fraction;
+    Some(if negative { -answer } else { answer })
+}
+
+/// The e-TeX last-line adjustment (etex.ch:6141): the badness of the final
+/// line when its stretch (or shrink) is made to continue the previous
+/// line's adjustment.
+///
+/// `prev_short` and `prev_glue` are the `active_short` and `active_glue` of
+/// the active node the last line starts from.  The third result is the
+/// adjustment `g` the paragraph's `\parfillskip` is widened by.
+fn last_line_adjustment(
+    prev_short: i64,
+    prev_glue: i64,
+    shortfall: i64,
+    seg: &Sums,
+    fill_width: [i64; 3],
+    last_line_fit: i32,
+) -> Option<(i32, usize, i64)> {
+    // The previous line was neither stretched nor shrunk, or was
+    // infinitely bad.
+    if prev_short == 0 || prev_glue <= 0 {
+        return None;
+    }
+    // The line's infinite stretch must be the parfillskip's, exactly.
+    if seg.stretch[Order::Fil.index()] != fill_width[0]
+        || seg.stretch[Order::Fill.index()] != fill_width[1]
+        || seg.stretch[Order::Filll.index()] != fill_width[2]
+    {
+        return None;
+    }
+    let mut g = if prev_short > 0 {
+        seg.normal_stretch()
+    } else {
+        seg.shrink
+    };
+    if g <= 0 {
+        return None;
+    }
+    let mut error = false;
+    g = match fract(g, prev_short, prev_glue, MAX_DIMEN) {
+        Some(value) => value,
+        None => {
+            error = true;
+            0
+        }
+    };
+    if last_line_fit < 1000 {
+        g = match fract(g, i64::from(last_line_fit), 1000, MAX_DIMEN) {
+            Some(value) => value,
+            None => {
+                error = true;
+                0
+            }
+        };
+    }
+    if error {
+        g = if prev_short > 0 {
+            MAX_DIMEN + 1
+        } else {
+            -MAX_DIMEN
+        };
+    }
+    if g > 0 {
+        // Stretching.  The line is never asked to stretch further than its
+        // own shortfall.
+        if g > shortfall {
+            g = shortfall;
+        }
+        if g > 7_230_584 && seg.normal_stretch() < 1_663_497 {
+            return Some((INF_BAD, VERY_LOOSE, g));
+        }
+        let b = badness(g, seg.normal_stretch());
+        let fit = if b > 99 {
+            VERY_LOOSE
+        } else if b > 12 {
+            LOOSE
+        } else {
+            DECENT
+        };
+        Some((b, fit, g))
+    } else if g < 0 {
+        // Shrinking.
+        if -g > seg.shrink {
+            g = -seg.shrink;
+        }
+        let b = badness(-g, seg.shrink);
+        let fit = if b > 12 { TIGHT } else { DECENT };
+        Some((b, fit, g))
+    } else {
+        None
+    }
+}
+
+/// One pass's chosen path, with the last line's adjustment.
+struct Pass {
+    path: Vec<usize>,
+    /// `active_short` of the chosen last active node.
+    short: i64,
+    /// `active_glue` of the chosen last active node.
+    glue: i64,
+}
+
 fn run_pass(
     list: &[Node],
     params: &Params,
@@ -534,7 +708,27 @@ fn run_pass(
     hyphenate: bool,
     final_pass: bool,
     extra_stretch: i64,
-) -> Option<Vec<usize>> {
+) -> Option<Pass> {
+    // e-TeX's last-line adjustment needs the parfillskip to be the line's
+    // only infinite stretch, and the empty line not to be infinitely
+    // stretchable (etex.ch:6111).
+    let mut do_last_line_fit = false;
+    let mut fill_width = [0i64; 3];
+    if params.last_line_fit > 0 {
+        let par_fillskip = params.par_fillskip;
+        let mut background = glue_sums(&params.left_skip);
+        background.add(glue_sums(&params.right_skip));
+        if par_fillskip.stretch > 0
+            && par_fillskip.stretch_order != Order::Normal
+            && background.stretch[Order::Fil.index()] == 0
+            && background.stretch[Order::Fill.index()] == 0
+            && background.stretch[Order::Filll.index()] == 0
+        {
+            do_last_line_fit = true;
+            fill_width[par_fillskip.stretch_order.index() - 1] =
+                i64::from(par_fillskip.stretch);
+        }
+    }
     let breaks = breaks_of(list, params, hyphenate);
     let n = list.len();
 
@@ -582,6 +776,8 @@ fn run_pass(
         // first line pays no double-hyphen demerits.
         flagged: false,
         line: 1,
+        short: 0,
+        glue: 0,
     });
     let mut active: Vec<usize> = vec![0];
 
@@ -623,27 +819,72 @@ fn run_pass(
                 .unwrap_or(1);
             let (_, width) = shape.at(line, params.width);
             let shortfall = i64::from(width) - seg.width;
-            let (b, fit) = badness_and_fit(shortfall, &seg);
+            let (base_b, base_fit) = badness_and_fit(shortfall, &seg);
 
             // An overfull line, or a forced break, ends the life of the
             // breakpoint it started from: later lines from there can only be
             // worse (tex.web:16769).
             let mut artificial = false;
-            if b > INF_BAD || brk.forced {
+            if base_b > INF_BAD || brk.forced {
                 if final_pass && !any && single {
                     // Do not lose touch with the breaks already found.
                     artificial = true;
-                } else if b > threshold {
+                } else if base_b > threshold {
                     dead.push(a);
                     continue;
                 }
                 dead.push(a);
-            } else if b > threshold {
+            } else if base_b > threshold
+                && !(do_last_line_fit && brk.at == n && shortfall > 0 && seg.infinite())
+            {
                 continue;
             }
 
             for (prev_fit, state) in states[a].iter().enumerate() {
                 let Some(state) = state else { continue };
+                // e-TeX's last-line algorithm, in TeX's own order: the
+                // special computation for the final line first, then the
+                // ordinary badness, and the adjustment values stored beside
+                // the fitness (etex.ch:6141, 6162, 6188).
+                let (b, fit, short, glue) = if !do_last_line_fit {
+                    (base_b, base_fit, 0, 0)
+                } else if brk.at == n {
+                    if shortfall > 0 && seg.infinite() {
+                        match last_line_adjustment(
+                            state.short,
+                            state.glue,
+                            shortfall,
+                            &seg,
+                            fill_width,
+                            params.last_line_fit,
+                        ) {
+                            // The adjusted line keeps the real shortfall for
+                            // the final parfillskip adjustment.
+                            Some((b, fit, g)) => (b, fit, shortfall, g),
+                            None => (0, DECENT, 0, 0),
+                        }
+                    } else {
+                        // `if cur_p=null then shortfall:=0` (etex.ch:6189):
+                        // an unadjusted last line stores nothing.
+                        (base_b, base_fit, 0, 0)
+                    }
+                } else if shortfall > 0 && seg.infinite() {
+                    // Infinite stretch and the algorithm on: the shortfall
+                    // is not carried on the active node.
+                    (0, DECENT, 0, 0)
+                } else {
+                    let glue = if shortfall > 0 {
+                        seg.normal_stretch()
+                    } else if shortfall < 0 {
+                        seg.shrink
+                    } else {
+                        0
+                    };
+                    (base_b, base_fit, shortfall, glue)
+                };
+                if b > threshold && !artificial {
+                    continue;
+                }
                 let d = if artificial {
                     0
                 } else {
@@ -657,6 +898,8 @@ fn run_pass(
                         prev_fit,
                         flagged: brk.flagged,
                         line: line + 1,
+                        short,
+                        glue,
                     });
                 }
                 any = true;
@@ -681,6 +924,8 @@ fn run_pass(
         .enumerate()
         .filter_map(|(f, s)| s.map(|s| (f, s)))
         .min_by_key(|(_, s)| s.demerits)?;
+    let short = state.short;
+    let glue = state.glue;
     let mut path = vec![breaks[last - 1].at];
     let mut index = state.prev;
     let mut prev_fit = state.prev_fit;
@@ -691,7 +936,7 @@ fn run_pass(
         prev_fit = state.prev_fit;
     }
     path.reverse();
-    Some(path)
+    Some(Pass { path, short, glue })
 }
 
 /// Break a paragraph into lines, trying the passes of "line_break"
@@ -773,9 +1018,9 @@ pub fn break_paragraph(
 ) -> BrokenParagraph {
     let input_len = list.len();
     let plain = with_parfillskip(list, params.par_fillskip);
-    let mut path = None;
+    let mut pass = None;
     if params.pretolerance >= 0 {
-        path = run_pass(&plain, params, shape, params.pretolerance, false, false, 0);
+        pass = run_pass(&plain, params, shape, params.pretolerance, false, false, 0);
     }
     // Hyphenation inserts a discretionary at every hyphen point of every
     // word, once, before the second pass looks for breaks.
@@ -793,17 +1038,17 @@ pub fn break_paragraph(
     let mut nodes = plain;
     let mut recorded: Option<Vec<(usize, usize)>> = None;
     if let Some((broken, ranges)) = hyphenated {
-        if path.is_none() {
+        if pass.is_none() {
             nodes = broken;
             recorded = Some(ranges);
         }
     }
-    if path.is_none() {
+    if pass.is_none() {
         let final_pass = params.emergency_stretch <= 0;
-        path = run_pass(&nodes, params, shape, params.tolerance, true, final_pass, 0);
+        pass = run_pass(&nodes, params, shape, params.tolerance, true, final_pass, 0);
     }
-    if path.is_none() {
-        path = run_pass(
+    if pass.is_none() {
+        pass = run_pass(
             &nodes,
             params,
             shape,
@@ -813,7 +1058,23 @@ pub fn break_paragraph(
             i64::from(params.emergency_stretch),
         );
     }
-    let path = path.unwrap_or_else(|| vec![nodes.len()]);
+    let (path, short, glue) = pass.map_or_else(|| (vec![nodes.len()], 0, 0), |p| {
+        (p.path, p.short, p.glue)
+    });
+    // e-TeX's `@<Adjust the final line of the paragraph@>` (etex.ch:6220):
+    // the parfillskip is widened by the last line's shortfall less its
+    // adjustment, and loses its infinite stretch, so the line is set to
+    // that width (etex.ch:6220).  The node is the last of the list the
+    // passes number -- the sentinel `with_parfillskip` appended.
+    if short != 0 {
+        if let Some(Node::Glue(fill)) = nodes.last_mut() {
+            let delta = (short - glue)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as Scaled;
+            fill.width = fill.width.saturating_add(delta);
+            fill.stretch = 0;
+        }
+    }
     let breaks = path
         .iter()
         .map(|&at| Break {
@@ -1074,10 +1335,17 @@ fn hyphenate_word(nodes: &[Node], h: &Hyphenator, out: &mut Vec<Node>) {
             return;
         }
     }
+    // A point is a gap: point k is between letters k - 1 and k.  The
+    // discretionary goes before any kern that follows the left letter:
+    // TeX deletes the whole word and reconstitutes it (tex.web:17682), so a
+    // kern across the hyphen point -- cmr10's n-t kern, say -- is not set,
+    // and at a break the kern is pruned from the start of the next line.
+    let mut inserted: Option<u8> = None;
     for (k, node) in nodes.iter().enumerate() {
-        // A point is a gap: point k is between letters k - 1 and k.
-        if k > 0 && points.contains(&(starts[k] as u8)) {
+        let at = starts[k] as u8;
+        if k > 0 && points.contains(&at) && inserted != Some(at) {
             out.push(Node::disc(vec![h.hyphen.clone()], Vec::new(), Vec::new()));
+            inserted = Some(at);
         }
         out.push(node.clone());
     }
