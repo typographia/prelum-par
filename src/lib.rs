@@ -267,7 +267,7 @@ fn precedes_break(n: &Node) -> bool {
 
 /// A legal breakpoint.
 #[derive(Clone, Copy, Debug)]
-struct Break {
+struct Breakpoint {
     /// The index of the node at the break; list.len() is the forced end.
     at: usize,
     /// The penalty of the break, 0 for glue, kern and discretionary.
@@ -278,7 +278,7 @@ struct Break {
     forced: bool,
 }
 
-fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
+fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Breakpoint> {
     let mut breaks = Vec::new();
     // `auto_breaking` starts out true, is turned off by `\mathon` and on
     // again by `\mathoff` (tex.web:17084): no glue inside an inline formula
@@ -293,7 +293,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
                 // itself, because `precedes_break` would refuse it.
                 auto_breaking = !m.before;
                 if auto_breaking && matches!(list.get(i + 1), Some(Node::Glue(_))) {
-                    breaks.push(Break {
+                    breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
                         flagged: false,
@@ -305,7 +305,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
                 // Legal unless the previous node cannot be one: not after
                 // glue, a kern, a penalty or a formula's boundary.
                 if auto_breaking && (i == 0 || precedes_break(&list[i - 1])) {
-                    breaks.push(Break {
+                    breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
                         flagged: false,
@@ -315,7 +315,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
             }
             Node::Penalty(p) => {
                 if *p < INF_PENALTY {
-                    breaks.push(Break {
+                    breaks.push(Breakpoint {
                         at: i,
                         penalty: *p,
                         flagged: false,
@@ -327,7 +327,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
                 // `kern_break`: an explicit kern before glue is a breakpoint,
                 // but not inside a formula (tex.web:17061).
                 if auto_breaking && matches!(list.get(i + 1), Some(Node::Glue(_))) {
-                    breaks.push(Break {
+                    breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
                         flagged: false,
@@ -339,7 +339,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
             // discretionary has no pre-break text and `hyphen_penalty`
             // otherwise (tex.web:17130); both are penalties on the break, so
             // they enter the demerits squared.
-            Node::Discretionary(d) if hyphenate => breaks.push(Break {
+            Node::Discretionary(d) if hyphenate => breaks.push(Breakpoint {
                 at: i,
                 penalty: if d.pre.is_empty() {
                     params.ex_hyphen_penalty
@@ -355,7 +355,7 @@ fn breaks_of(list: &[Node], params: &Params, hyphenate: bool) -> Vec<Break> {
     // The paragraph always ends with a forced break, and TeX calls that
     // break `hyphenated` (tex.web:17198): a hyphen at the end of the last
     // line pays `\finalhyphendemerits`, not `\doublehyphendemerits`.
-    breaks.push(Break {
+    breaks.push(Breakpoint {
         at: list.len(),
         penalty: EJECT_PENALTY,
         flagged: true,
@@ -414,7 +414,7 @@ fn demerits(
     b: i32,
     fit: usize,
     prev_fit: usize,
-    brk: &Break,
+    brk: &Breakpoint,
     last: bool,
     prev_flagged: bool,
 ) -> i64 {
@@ -668,13 +668,72 @@ pub fn break_lines(
     shape: Shape<'_>,
     hyphenator: Option<&Hyphenator>,
 ) -> Vec<Line> {
+    let plan = break_paragraph(list, params, shape, hyphenator);
+    let path: Vec<usize> = plan.breaks.iter().map(|b| b.at).collect();
+    build_lines(&plan.nodes, &path, params)
+}
+
+/// One chosen breakpoint, in `BrokenParagraph::nodes` coordinates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Break {
+    /// The index of the break node — a glue, a penalty or a discretionary —
+    /// or `nodes.len()` for the final forced end, which has no node.
+    pub at: usize,
+    /// The break node is a discretionary, so the line ends with a hyphen.
+    pub hyphenated: bool,
+    /// An eject penalty, or the final end of the paragraph.
+    pub forced: bool,
+}
+
+/// A paragraph the breaker has broken, with the positions it chose.
+///
+/// A host that maps lines back to its own items wants these indices rather
+/// than the cloned `Line`s: equal glyphs are indistinguishable after a
+/// clone, and hyphenation inserts nodes.  `plain_ranges` says where each
+/// returned node came from in the caller's list.
+pub struct BrokenParagraph {
+    /// The list the indices refer to: the post-hyphenation list when a later
+    /// pass found the breaks, otherwise the caller's list with the
+    /// \parfillskip sentinel appended.
+    pub nodes: Vec<Node>,
+    /// The chosen breaks, in line order.  The last one is the forced end,
+    /// at `nodes.len()`.
+    pub breaks: Vec<Break>,
+    /// One half-open range per node, into the caller's list.  An unchanged
+    /// input node `i` maps to `(i, i + 1)`; a node hyphenation inserted, and
+    /// the pieces of a word it re-set, map to the original word's range; the
+    /// \parfillskip sentinel maps to `(list.len(), list.len())`.
+    pub plain_ranges: Vec<(usize, usize)>,
+}
+
+impl BrokenParagraph {
+    /// The nodes of one line: the unchanged material between two breaks,
+    /// with the pruning `line_start` applies at the start of a line.
+    #[must_use]
+    pub fn line_node_range(
+        &self,
+        previous: Option<&Break>,
+        current: &Break,
+    ) -> std::ops::Range<usize> {
+        let start = line_start(&self.nodes, previous.map(|b| b.at));
+        start..current.at.min(self.nodes.len())
+    }
+}
+
+/// Break a paragraph and report where, without building the lines.
+///
+/// The search is the one `break_lines` runs: `\pretolerance` without
+/// hyphenation, then `\tolerance` with it, then the emergency pass.  See
+/// `break_lines` for which list the returned indices number.
+#[must_use]
+pub fn break_paragraph(
+    list: &[Node],
+    params: &Params,
+    shape: Shape<'_>,
+    hyphenator: Option<&Hyphenator>,
+) -> BrokenParagraph {
+    let input_len = list.len();
     let plain = with_parfillskip(list, params.par_fillskip);
-    // The first pass does not hyphenate, so a path it finds numbers the nodes
-    // of `plain`; the later passes number those of `broken`, which has a
-    // discretionary at every hyphen point.  Building the lines from the wrong
-    // one cuts the last line short: its \parfillskip is gone, so the line is
-    // set with finite glue instead of fil.
-    let mut source: &[Node] = &plain;
     let mut path = None;
     if params.pretolerance >= 0 {
         path = run_pass(&plain, params, shape, params.pretolerance, false, false, 0);
@@ -684,20 +743,29 @@ pub fn break_lines(
     #[cfg(feature = "hyphen")]
     let hyphenated = hyphenator.map(|h| hyphenate_words(&plain, h));
     #[cfg(not(feature = "hyphen"))]
-    let hyphenated: Option<Vec<Node>> = {
+    let hyphenated: Option<(Vec<Node>, Vec<(usize, usize)>)> = {
         let _ = hyphenator;
         None
     };
-    let broken = hyphenated.as_deref().unwrap_or(&plain);
-    if path.is_none() {
-        source = broken;
-        let final_pass = params.emergency_stretch <= 0;
-        path = run_pass(broken, params, shape, params.tolerance, true, final_pass, 0);
+    // The first pass numbers `plain`, so its path is built from `plain`; the
+    // later passes number the hyphenated list when there is one.  Building
+    // the lines from the wrong list cuts the last line short: its
+    // \parfillskip is gone, so it is set with finite glue instead of fil.
+    let mut nodes = plain;
+    let mut recorded: Option<Vec<(usize, usize)>> = None;
+    if let Some((broken, ranges)) = hyphenated {
+        if path.is_none() {
+            nodes = broken;
+            recorded = Some(ranges);
+        }
     }
     if path.is_none() {
-        source = broken;
+        let final_pass = params.emergency_stretch <= 0;
+        path = run_pass(&nodes, params, shape, params.tolerance, true, final_pass, 0);
+    }
+    if path.is_none() {
         path = run_pass(
-            broken,
+            &nodes,
             params,
             shape,
             params.tolerance,
@@ -706,9 +774,40 @@ pub fn break_lines(
             i64::from(params.emergency_stretch),
         );
     }
-    match path {
-        Some(path) => build_lines(source, &path, params),
-        None => build_lines(&plain, &[plain.len()], params),
+    let path = path.unwrap_or_else(|| vec![nodes.len()]);
+    let breaks = path
+        .iter()
+        .map(|&at| Break {
+            at,
+            hyphenated: matches!(nodes.get(at), Some(Node::Discretionary(_))),
+            forced: at == nodes.len()
+                || matches!(nodes.get(at), Some(Node::Penalty(p)) if *p <= EJECT_PENALTY),
+        })
+        .collect();
+    let plain_ranges = match recorded {
+        Some(mut ranges) => {
+            // The sentinel nodes are not the caller's: they map empty.
+            for range in &mut ranges {
+                if range.0 >= input_len {
+                    *range = (input_len, input_len);
+                }
+            }
+            ranges
+        }
+        None => (0..nodes.len())
+            .map(|i| {
+                if i < input_len {
+                    (i, i + 1)
+                } else {
+                    (input_len, input_len)
+                }
+            })
+            .collect(),
+    };
+    BrokenParagraph {
+        nodes,
+        breaks,
+        plain_ranges,
     }
 }
 
@@ -723,8 +822,12 @@ pub fn break_lines(
 /// whatsit between the glue and the first letter (tex.web:17570); our kern
 /// nodes carry no subtype, so every kern is taken as a normal one.
 #[cfg(feature = "hyphen")]
-fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
+fn hyphenate_words(
+    list: &[Node],
+    h: &Hyphenator,
+) -> (Vec<Node>, Vec<(usize, usize)>) {
     let mut out = Vec::with_capacity(list.len());
+    let mut ranges = Vec::with_capacity(list.len());
     let mut i = 0;
     let mut in_math = false;
     while i < list.len() {
@@ -732,10 +835,12 @@ fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
             Node::Math(m) => {
                 in_math = m.before;
                 out.push(list[i].clone());
+                ranges.push((i, i + 1));
                 i += 1;
             }
             Node::Glue(_) if !in_math => {
                 out.push(list[i].clone());
+                ranges.push((i, i + 1));
                 i += 1;
                 while let Some(node) = list.get(i) {
                     if matches!(
@@ -743,6 +848,7 @@ fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
                         Node::Kern(_) | Node::Special(_) | Node::Write(_) | Node::SavePos
                     ) {
                         out.push(node.clone());
+                        ranges.push((i, i + 1));
                         i += 1;
                     } else {
                         break;
@@ -753,16 +859,24 @@ fn hyphenate_words(list: &[Node], h: &Hyphenator) -> Vec<Node> {
                     while i < list.len() && is_letter_node(&list[i]) {
                         i += 1;
                     }
+                    // Every node the run produces -- a hyphen, a re-set
+                    // piece, or a character that stayed -- came from the
+                    // whole word, so they all map to its range.
+                    let before = out.len();
                     hyphenate_run(&list[start..i], h, &mut out);
+                    for _ in before..out.len() {
+                        ranges.push((start, i));
+                    }
                 }
             }
             node => {
                 out.push(node.clone());
+                ranges.push((i, i + 1));
                 i += 1;
             }
         }
     }
-    out
+    (out, ranges)
 }
 
 /// Whether a node can be part of a word: a character, or a ligature made of

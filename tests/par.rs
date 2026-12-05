@@ -5,7 +5,7 @@
 //! arithmetic is easy to follow.
 
 use prelum_box::{Dimensions, Glue, MathNode, Node, Order, Scaled};
-use prelum_par::{break_lines, Line, Params, Shape};
+use prelum_par::{break_lines, break_paragraph, Line, Params, Shape};
 
 /// One point.
 const PT: Scaled = 65_536;
@@ -379,6 +379,64 @@ fn rule_failure_the_last_line_takes_the_parfillskip_1() {
 // ----------------------------------------------------------------
 // AFormulaIsNotBrokenOrHyphenated
 // ----------------------------------------------------------------
+
+#[test]
+fn a_plan_names_the_forced_end_of_the_paragraph() {
+    let list = words(&[30, 30], glue(0, 100, 0));
+    let plan = break_paragraph(&list, &params(100), Shape::default(), None);
+    let last = plan.breaks.last().expect("a break");
+    assert_eq!(last.at, plan.nodes.len());
+    assert!(last.forced);
+    assert!(!last.hyphenated);
+    assert_eq!(plan.plain_ranges.len(), plan.nodes.len());
+}
+
+#[test]
+fn the_plan_maps_the_parfillskip_sentinel_and_a_replaced_tail() {
+    // The input ends with glue: with_parfillskip turns that node into the
+    // INF penalty and appends only the fillskip.
+    let list = words(&[30, 30], glue(0, 100, 0));
+    let input_len = list.len();
+    let plan = break_paragraph(&list, &params(100), Shape::default(), None);
+    assert_eq!(plan.nodes.len(), input_len + 1);
+    assert_eq!(
+        plan.plain_ranges[input_len - 1],
+        (input_len - 1, input_len),
+        "the replaced tail keeps its input index"
+    );
+    assert_eq!(
+        plan.plain_ranges[input_len],
+        (input_len, input_len),
+        "the appended fillskip is not the caller's"
+    );
+}
+
+#[test]
+fn an_empty_paragraph_is_one_empty_line() {
+    let plan = break_paragraph(&[], &params(100), Shape::default(), None);
+    assert_eq!(plan.nodes.len(), 2, "the INF penalty and the fillskip");
+    assert!(matches!(plan.nodes[0], Node::Penalty(10_000)));
+    assert!(matches!(plan.nodes[1], Node::Glue(_)));
+    assert_eq!(plan.breaks.len(), 1);
+    assert_eq!(plan.breaks[0].at, 2);
+    assert!(plan.breaks[0].forced);
+    assert_eq!(plan.plain_ranges, vec![(0, 0), (0, 0)]);
+    assert_eq!(break_with(&[], &params(100)).len(), 1);
+}
+
+#[test]
+fn a_line_range_keeps_the_last_lines_parfillskip() {
+    let list = words(&[30, 30, 30], glue(0, 100, 0));
+    let plan = break_paragraph(&list, &params(100), Shape::default(), None);
+    let previous = plan.breaks.get(plan.breaks.len() - 2);
+    let last = plan.breaks.last().expect("a break");
+    let range = plan.line_node_range(previous, last);
+    assert_eq!(range.end, plan.nodes.len());
+    assert!(
+        matches!(plan.nodes[range.end - 1], Node::Glue(g) if g.stretch_order == Order::Fil),
+        "the last line's material ends with the parfillskip"
+    );
+}
 
 /// The width a line's nodes take.
 fn width(nodes: &[Node]) -> Scaled {

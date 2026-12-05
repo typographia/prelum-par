@@ -9,7 +9,7 @@
 use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
 use prelum_font_tfm::Tfm;
 use prelum_hyphen::Hyphenation;
-use prelum_par::{break_lines, Hyphenator, Params, Shape};
+use prelum_par::{break_lines, break_paragraph, Hyphenator, Params, Shape};
 
 /// One point.
 const PT: Scaled = 65_536;
@@ -356,6 +356,45 @@ fn aaaa_letters() -> Vec<Node> {
 /// The width a line's nodes take.
 fn width(nodes: &[Node]) -> Scaled {
     nodes.iter().map(|node| node.dims().width).sum()
+}
+
+#[test]
+fn a_hyphenated_plan_maps_every_node_to_the_word_it_came_from() {
+    // Two words; only the second is after a glue, so only its four letters
+    // are hyphenated.  Every node the run produced -- characters and the
+    // inserted discretionaries -- maps to the whole run's range.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = vec![word(20), glue(10, 0, 0)];
+    list.extend(aaaa_letters());
+    let plan = break_paragraph(&list, &params(100), Shape::default(), Some(&h));
+    assert_eq!(plan.plain_ranges.len(), plan.nodes.len());
+    let mut previous = 0;
+    for &(start, end) in &plan.plain_ranges {
+        assert!(start <= end, "a range is ordered");
+        assert!(start >= previous, "ranges are monotonic");
+        previous = start;
+    }
+    let mut discretionaries = 0;
+    for (i, node) in plan.nodes.iter().enumerate() {
+        if matches!(node, Node::Discretionary(_)) {
+            discretionaries += 1;
+            assert_eq!(
+                plan.plain_ranges[i],
+                (2, 6),
+                "inserted at node {i} inside the second word"
+            );
+        }
+    }
+    assert!(discretionaries > 0, "the word has a hyphen point");
+    assert!(
+        plan.breaks
+            .iter()
+            .any(|b| b.hyphenated && matches!(plan.nodes.get(b.at), Some(Node::Discretionary(_)))),
+        "the first line breaks at a discretionary"
+    );
 }
 
 #[test]
