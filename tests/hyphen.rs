@@ -48,6 +48,7 @@ fn params(points: i64) -> Params {
         final_hyphen_demerits: 5_000,
         emergency_stretch: 0,
         last_line_fit: 0,
+        text_direction: false,
     }
 }
 

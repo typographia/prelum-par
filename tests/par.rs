@@ -4,7 +4,7 @@
 //! scaled points; one "point" here is a round number of them, so the badness
 //! arithmetic is easy to follow.
 
-use prelum_box::{Dimensions, Glue, MathNode, Node, Order, Scaled};
+use prelum_box::{Dimensions, DirKind, Glue, MathNode, Node, Order, Scaled};
 use prelum_par::{break_lines, break_paragraph, BrokenParagraph, Line, Params, Shape};
 
 /// One point.
@@ -56,6 +56,7 @@ fn params(points: i64) -> Params {
         final_hyphen_demerits: 5_000,
         emergency_stretch: 0,
         last_line_fit: 0,
+        text_direction: false,
     }
 }
 
@@ -631,4 +632,113 @@ fn a_tag_at_the_start_does_not_change_the_paragraph() {
             .collect()
     };
     assert_eq!(widths(&a), widths(&b));
+}
+
+
+/// The direction markers of a line, in order.
+fn markers(nodes: &[Node]) -> Vec<DirKind> {
+    nodes
+        .iter()
+        .filter_map(|node| match node {
+            Node::Dir(kind) => Some(*kind),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rule_success_a_direction_run_is_closed_at_every_line_boundary() {
+    // Three 40 point words in a 100 point line break into two lines.  A
+    // `\\beginR` that opens on the first line and a `\\endR` that closes on
+    // the second leaves each line a self-contained run: the first ends with
+    // `\\endR`, the second opens with `\\beginR` (etex.ch:3838-3845).
+    let mut p = params(100);
+    p.text_direction = true;
+    let list = vec![
+        Node::Dir(DirKind::BeginR),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::Dir(DirKind::EndR),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        markers(&lines[0].nodes),
+        vec![DirKind::BeginR, DirKind::EndR]
+    );
+    assert_eq!(
+        markers(&lines[1].nodes),
+        vec![DirKind::BeginR, DirKind::EndR]
+    );
+}
+
+#[test]
+fn rule_failure_a_direction_run_is_closed_at_every_line_boundary_1() {
+    // With `\\TeXXeTstate` off no marker is synthesised at the break.
+    let p = params(100);
+    let list = vec![
+        Node::Dir(DirKind::BeginR),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::Dir(DirKind::EndR),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(markers(&lines[0].nodes), vec![DirKind::BeginR]);
+    assert_eq!(markers(&lines[1].nodes), vec![DirKind::EndR]);
+}
+
+#[test]
+fn rule_success_a_formula_spanning_a_line_break_opens_and_closes_with_markers() {
+    // A forced break inside a formula: the first line closes the formula
+    // material with `\\endM` and the second opens with `\\beginM`, so the
+    // formula reads as one piece when the lines are unboxed (etex.ch:3838).
+    let mut p = params(100);
+    p.text_direction = true;
+    let list = vec![
+        Node::Math(MathNode {
+            before: true,
+            width: 0,
+        }),
+        word(40),
+        Node::penalty(-10_000),
+        word(40),
+        Node::Math(MathNode {
+            before: false,
+            width: 0,
+        }),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(markers(&lines[0].nodes), vec![DirKind::EndM]);
+    assert_eq!(markers(&lines[1].nodes), vec![DirKind::BeginM]);
+}
+
+#[test]
+fn rule_failure_a_formula_spanning_a_line_break_opens_and_closes_with_markers_1() {
+    // Without the switch the formula markers are not supplied.
+    let p = params(100);
+    let list = vec![
+        Node::Math(MathNode {
+            before: true,
+            width: 0,
+        }),
+        word(40),
+        Node::penalty(-10_000),
+        word(40),
+        Node::Math(MathNode {
+            before: false,
+            width: 0,
+        }),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2);
+    assert!(markers(&lines[0].nodes).is_empty());
+    assert!(markers(&lines[1].nodes).is_empty());
 }

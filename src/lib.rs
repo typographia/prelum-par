@@ -9,7 +9,7 @@
 //! over all pairs of breakpoints: the delta nodes are a memory trick, and the
 //! chosen path is the same.
 
-use prelum_box::{badness, Dimensions, Glue, MathNode, Node, Order, Scaled};
+use prelum_box::{badness, Dimensions, DirKind, Glue, MathNode, Node, Order, Scaled};
 #[cfg(feature = "hyphen")]
 use prelum_font_tfm::{set_word, Piece, Tfm};
 #[cfg(feature = "hyphen")]
@@ -74,6 +74,11 @@ pub struct Params {
     /// line inherits, in thousandths (etex.ch:6103).  Zero turns the
     /// algorithm off.
     pub last_line_fit: i32,
+    /// Whether `\TeXXeTstate` is positive.  When it is, e-TeX's LR stack is
+    /// kept across lines, so a line that starts or ends inside a formula or
+    /// a direction run opens and closes with a marker of its own
+    /// (etex.ch:3838-3845, 3916-3975).
+    pub text_direction: bool,
 }
 
 /// The width and the indent of each line: `\parshape`, `\hangindent`, or
@@ -283,11 +288,13 @@ fn discardable(n: &Node) -> bool {
 /// Whether a break at the glue after this node is legal: TeX's
 /// `precedes_break` (tex.web:3109).  A `\mathon`/`\mathoff` is not a legal
 /// predecessor, nor is glue (leaders are glue), a kern or a penalty; a
-/// character is.
+/// character is.  A direction directive is a math node in e-TeX
+/// (etex.ch:3880) and so is not a legal predecessor either.
 fn precedes_break(n: &Node) -> bool {
     !matches!(
         n,
         Node::Math(_)
+            | Node::Dir(_)
             | Node::Glue(_)
             | Node::Leaders(_)
             | Node::Kern(_)
@@ -295,13 +302,14 @@ fn precedes_break(n: &Node) -> bool {
     )
 }
 
-/// Whether the next non-tag node after `i` is glue.  A tag is transparent
-/// to the kern and formula lookahead for the same reason it is transparent
-/// to `precedes_break`: it must not change where the paragraph breaks.
+/// Whether the next non-transparent node after `i` is glue.  A tag and a
+/// direction directive are transparent to the kern and formula lookahead for
+/// the same reason: neither takes room, and neither may change where the
+/// paragraph breaks.
 fn glue_follows(list: &[Node], i: usize) -> bool {
     list[i + 1..]
         .iter()
-        .find(|node| !matches!(node, Node::Tag(_)))
+        .find(|node| !matches!(node, Node::Tag(_) | Node::Dir(_)))
         .is_some_and(|node| matches!(node, Node::Glue(_)))
 }
 
@@ -963,9 +971,26 @@ pub fn break_lines(
     shape: Shape<'_>,
     hyphenator: Option<&Hyphenator>,
 ) -> Vec<Line> {
+    break_lines_with_lr(list, params, shape, hyphenator, &[]).0
+}
+
+/// The same, carrying e-TeX's LR stack across a paragraph: the stack is the
+/// open direction runs, outermost first, and a display that interrupts the
+/// paragraph resumes with them still open (etex.ch:3916-3952).  The returned
+/// stack is what the resumed paragraph starts from.
+#[must_use]
+pub fn break_lines_with_lr(
+    list: &[Node],
+    params: &Params,
+    shape: Shape<'_>,
+    hyphenator: Option<&Hyphenator>,
+    initial: &[DirKind],
+) -> (Vec<Line>, Vec<DirKind>) {
     let plan = break_paragraph(list, params, shape, hyphenator);
     let path: Vec<usize> = plan.breaks.iter().map(|b| b.at).collect();
-    build_lines(&plan.nodes, &path, params)
+    let initial: Vec<LrOpen> = initial.iter().filter_map(|kind| LrOpen::from_kind(*kind)).collect();
+    let (lines, lr) = build_lines(&plan.nodes, &path, params, &initial);
+    (lines, lr.iter().map(|open| open.kind()).collect())
 }
 
 /// One chosen breakpoint, in `BrokenParagraph::nodes` coordinates.
@@ -1145,6 +1170,19 @@ fn hyphenate_words(
         match &list[i] {
             Node::Math(m) => {
                 in_math = m.before;
+                out.push(list[i].clone());
+                ranges.push((i, i + 1));
+                i += 1;
+            }
+            Node::Dir(kind) => {
+                // The markers `post_line_break` leaves in a built line are
+                // formula boundaries too: an unboxed line re-hyphenates its
+                // words from where the formula ended, not across it.
+                match kind {
+                    DirKind::BeginM => in_math = true,
+                    DirKind::EndM => in_math = false,
+                    _ => {}
+                }
                 out.push(list[i].clone());
                 ranges.push((i, i + 1));
                 i += 1;
@@ -1627,10 +1665,97 @@ fn pieces(pieces: Vec<Piece>, font: u16) -> Vec<Node> {
         .collect()
 }
 
+/// An open entry of e-TeX's LR stack, as the line breaker keeps it: the end
+/// directive that closes it (etex.ch:3890-3914).  A formula boundary
+/// (`\mathon`) is the stack's M entry; the direction directives are L and R.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LrOpen {
+    Math,
+    Left,
+    Right,
+}
+
+impl LrOpen {
+    /// The begin directive that opens this entry.
+    fn kind(self) -> DirKind {
+        match self {
+            Self::Math => DirKind::BeginM,
+            Self::Left => DirKind::BeginL,
+            Self::Right => DirKind::BeginR,
+        }
+    }
+
+    /// The entry a begin directive opens, if it is one.
+    fn from_kind(kind: DirKind) -> Option<Self> {
+        match kind {
+            DirKind::BeginM => Some(Self::Math),
+            DirKind::BeginL => Some(Self::Left),
+            DirKind::BeginR => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    fn begin(self) -> Node {
+        Node::Dir(match self {
+            Self::Math => DirKind::BeginM,
+            Self::Left => DirKind::BeginL,
+            Self::Right => DirKind::BeginR,
+        })
+    }
+
+    fn end(self) -> Node {
+        Node::Dir(match self {
+            Self::Math => DirKind::EndM,
+            Self::Left => DirKind::EndL,
+            Self::Right => DirKind::EndR,
+        })
+    }
+}
+
+/// `@<Adjust the LR stack@>` for one node of a line (etex.ch:3932-3938):
+/// a begin (or `\mathon`) pushes, a matching end (or `\mathoff`) pops, and
+/// an end that matches nothing leaves the stack as it was.
+fn adjust_lr(stack: &mut Vec<LrOpen>, node: &Node) {
+    let pop = match node {
+        Node::Math(m) => !m.before,
+        Node::Dir(DirKind::EndL | DirKind::EndR | DirKind::EndM) => true,
+        _ => false,
+    };
+    if pop {
+        let want = match node {
+            Node::Math(_) => Some(LrOpen::Math),
+            Node::Dir(DirKind::EndL) => Some(LrOpen::Left),
+            Node::Dir(DirKind::EndR) => Some(LrOpen::Right),
+            Node::Dir(DirKind::EndM) => Some(LrOpen::Math),
+            _ => None,
+        };
+        if want.is_some() && stack.last() == want.as_ref() {
+            stack.pop();
+        }
+        return;
+    }
+    match node {
+        Node::Math(m) if m.before => stack.push(LrOpen::Math),
+        Node::Dir(DirKind::BeginL) => stack.push(LrOpen::Left),
+        Node::Dir(DirKind::BeginR) => stack.push(LrOpen::Right),
+        Node::Dir(DirKind::BeginM) => stack.push(LrOpen::Math),
+        _ => {}
+    }
+}
+
 /// "post_line_break" (tex.web:17260): cut the list at the chosen breaks.
-fn build_lines(list: &[Node], path: &[usize], params: &Params) -> Vec<Line> {
+fn build_lines(
+    list: &[Node],
+    path: &[usize],
+    params: &Params,
+    initial: &[LrOpen],
+) -> (Vec<Line>, Vec<LrOpen>) {
     let mut lines = Vec::new();
     let mut from = None;
+    // e-TeX carries the LR stack from one line to the next, so a formula or
+    // a direction run that spans a break is closed at the end of one line
+    // and opened again at the start of the next (etex.ch:3838-3845).
+    let mut lr: Vec<LrOpen> = initial.to_vec();
     for &end in path {
         let mut nodes = Vec::new();
         // The post-break text of a discretionary opens the line.
@@ -1670,8 +1795,25 @@ fn build_lines(list: &[Node], path: &[usize], params: &Params) -> Vec<Line> {
         // back zero_glue for anything whose three dimensions are zero, so a
         // zero \leftskip adds no node however it was written (tex.web:8529).
         let left = params.left_skip;
-        if left.width != 0 || left.stretch != 0 || left.shrink != 0 {
+        let has_left = left.width != 0 || left.stretch != 0 || left.shrink != 0;
+        if has_left {
             nodes.insert(0, Node::glue(left));
+        }
+        if params.text_direction {
+            // The markers the stack held when the line began open it:
+            // innermost last, outermost first.  Scanning the line's own
+            // nodes then updates the stack, and what is still open is closed
+            // before \rightskip for the next line to reopen.
+            let open_before = lr.clone();
+            for node in &nodes {
+                adjust_lr(&mut lr, node);
+            }
+            let begins: Vec<Node> = open_before.iter().map(|open| open.begin()).collect();
+            let at = usize::from(has_left);
+            nodes.splice(at..at, begins);
+            let ends: Vec<Node> = lr.iter().rev().map(|open| open.end()).collect();
+            let before_rightskip = nodes.len().saturating_sub(1);
+            nodes.splice(before_rightskip..before_rightskip, ends);
         }
         let sums = list_sums(&nodes);
         let shortfall = i64::from(params.width) - sums.width;
@@ -1684,5 +1826,5 @@ fn build_lines(list: &[Node], path: &[usize], params: &Params) -> Vec<Line> {
         });
         from = Some(end);
     }
-    lines
+    (lines, lr)
 }
