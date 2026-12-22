@@ -9,7 +9,11 @@
 //! over all pairs of breakpoints: the delta nodes are a memory trick, and the
 //! chosen path is the same.
 
-use prelum_box::{badness, print_scaled, DirKind, Discretionary, Glue, MathNode, Node, Order, Scaled};
+use prelum_box::{
+    badness, is_margin_kern_tag, print_scaled, DirKind, Discretionary, Glue, MathNode, Node,
+    Order, Scaled, KERN_TAG_ACCENT, KERN_TAG_EXPLICIT, KERN_TAG_LEFT_MARGIN,
+    KERN_TAG_RIGHT_MARGIN,
+};
 #[cfg(feature = "hyphen")]
 use prelum_box::Dimensions;
 #[cfg(feature = "hyphen")]
@@ -47,6 +51,256 @@ pub trait FontMetrics {
 pub trait Reshape {
     /// Set `chars` in `font`, or None when the font cannot be set.
     fn reshape(&self, font: u16, chars: &[u32]) -> Option<Node>;
+}
+
+/// Which margin a protrusion kern sits at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MarginSide {
+    /// The left margin (`left_side` in pdftex.web).
+    Left,
+    /// The right margin (`right_side` in pdftex.web).
+    Right,
+}
+
+/// pdfTeX's character protrusion widths (`pdftex.web:20866`, `char_pw`).
+///
+/// The paragraph breaker asks for the width of the first and last protrusible
+/// character of a candidate line, in scaled points, when
+/// [`Protrusion::affects_line_breaking`] is true (pdfTeX `\pdfprotrudechars`
+/// greater than one).  The same widths become negative `margin_kern_node`
+/// kerns at the left and right edges of each finished line for every positive
+/// level.
+pub trait Protrusion {
+    /// `left_pw`: how far `node` protrudes into the left margin, positive to
+    /// the right.  Non-character nodes answer zero.
+    fn left_width(&self, node: &Node) -> i32;
+    /// `right_pw`: how far `node` protrudes into the right margin.
+    fn right_width(&self, node: &Node) -> i32;
+    /// Whether protrusion also changes line breaking (`\pdfprotrudechars>1`).
+    /// Level one inserts the kerns but leaves `line_break` untouched.
+    fn affects_line_breaking(&self) -> bool {
+        true
+    }
+}
+
+/// The margin protrusion kern starting at `list[index]`: a reserved tag
+/// immediately followed by the kern carrying the width.
+#[must_use]
+pub fn margin_kern_at(list: &[Node], index: usize) -> Option<(MarginSide, i32)> {
+    let side = match list.get(index) {
+        Some(Node::Tag(KERN_TAG_LEFT_MARGIN)) => MarginSide::Left,
+        Some(Node::Tag(KERN_TAG_RIGHT_MARGIN)) => MarginSide::Right,
+        _ => return None,
+    };
+    match list.get(index + 1) {
+        Some(Node::Kern(width)) => Some((side, *width)),
+        _ => None,
+    }
+}
+
+/// The margin protrusion kern whose kern node is at `list[index]`.
+#[must_use]
+pub fn margin_kern_ending_at(list: &[Node], index: usize) -> Option<(MarginSide, i32)> {
+    let Some(Node::Kern(width)) = list.get(index) else {
+        return None;
+    };
+    let side = match index.checked_sub(1).and_then(|i| list.get(i)) {
+        Some(Node::Tag(KERN_TAG_LEFT_MARGIN)) => MarginSide::Left,
+        Some(Node::Tag(KERN_TAG_RIGHT_MARGIN)) => MarginSide::Right,
+        _ => return None,
+    };
+    Some((side, *width))
+}
+
+/// Whether a node is skipable at a margin during character protrusion
+/// (`cp_skipable`, pdftex.web:24548).  A preceding explicit/accent/margin tag
+/// keeps a kern from counting as a normal (skipable) kern.
+#[must_use]
+pub fn protrusion_skipable(list: &[Node], index: usize) -> bool {
+    let Some(node) = list.get(index) else {
+        return true;
+    };
+    match node {
+        Node::Ins(_)
+        | Node::Mark(_)
+        | Node::Adjust(_)
+        | Node::Penalty(_)
+        | Node::Special(_)
+        | Node::Write(_)
+        | Node::SavePos => true,
+        Node::Tag(tag) => !is_margin_kern_tag(*tag),
+        Node::Discretionary(d) => d.pre.is_empty() && d.post.is_empty() && d.replace.is_empty(),
+        Node::Math(m) => m.width == 0,
+        Node::Dir(_) => true,
+        Node::Leaders(l) => glue_is_zero(&l.glue),
+        Node::Kern(width) => {
+            if *width == 0 {
+                return true;
+            }
+            let tagged = index.checked_sub(1).and_then(|i| match list.get(i) {
+                Some(Node::Tag(tag)) => Some(*tag),
+                _ => None,
+            });
+            !matches!(
+                tagged,
+                Some(
+                    KERN_TAG_EXPLICIT
+                        | KERN_TAG_ACCENT
+                        | KERN_TAG_LEFT_MARGIN
+                        | KERN_TAG_RIGHT_MARGIN
+                )
+            )
+        }
+        Node::Glue(glue) => glue_is_zero(glue),
+        Node::HList(hlist) => {
+            hlist.dims.width == 0
+                && hlist.dims.height == 0
+                && hlist.dims.depth == 0
+                && hlist.list.is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn glue_is_zero(glue: &Glue) -> bool {
+    glue.width == 0
+        && glue.stretch == 0
+        && glue.shrink == 0
+        && glue.stretch_order == Order::Normal
+        && glue.shrink_order == Order::Normal
+}
+
+/// Remove pdfTeX's top-level margin kerns, as `unpackage` does when a box is
+/// unboxed (`pdftex.web:30181`).  Nested boxes keep theirs.
+#[must_use]
+pub fn strip_margin_kerns(list: Vec<Node>) -> Vec<Node> {
+    let mut out = Vec::with_capacity(list.len());
+    let mut iter = list.into_iter().peekable();
+    while let Some(node) = iter.next() {
+        if let Node::Tag(tag) = node {
+            if is_margin_kern_tag(tag) && matches!(iter.peek(), Some(Node::Kern(_))) {
+                let _ = iter.next();
+                continue;
+            }
+        }
+        out.push(node);
+    }
+    out
+}
+
+fn find_left_skipable(
+    nodes: &[Node],
+    mut index: usize,
+    protrusion: &dyn Protrusion,
+) -> Option<i32> {
+    while index < nodes.len() {
+        if let Node::HList(hlist) = &nodes[index] {
+            if !hlist.list.is_empty() {
+                if let Some(width) = find_left_skipable(&hlist.list, 0, protrusion) {
+                    return Some(width);
+                }
+                index += 1;
+                continue;
+            }
+        }
+        if margin_kern_at(nodes, index).is_some() {
+            return Some(0);
+        }
+        if protrusion_skipable(nodes, index) {
+            index += 1;
+            continue;
+        }
+        return Some(protrusion.left_width(&nodes[index]));
+    }
+    None
+}
+
+fn find_right_skipable(
+    nodes: &[Node],
+    index: usize,
+    lower: usize,
+    protrusion: &dyn Protrusion,
+) -> Option<i32> {
+    if index < lower {
+        return None;
+    }
+    if let Node::HList(hlist) = &nodes[index] {
+        if !hlist.list.is_empty() {
+            if let Some(width) =
+                find_right_skipable(&hlist.list, hlist.list.len() - 1, 0, protrusion)
+            {
+                return Some(width);
+            }
+            if index == lower {
+                return None;
+            }
+            return find_right_skipable(nodes, index - 1, lower, protrusion);
+        }
+    }
+    if margin_kern_ending_at(nodes, index).is_some() {
+        return Some(0);
+    }
+    if protrusion_skipable(nodes, index) {
+        if index == lower {
+            return None;
+        }
+        return find_right_skipable(nodes, index - 1, lower, protrusion);
+    }
+    Some(protrusion.right_width(&nodes[index]))
+}
+
+fn find_left_total(list: &[Node], mut index: usize, protrusion: &dyn Protrusion) -> i32 {
+    while index < list.len() && discardable(&list[index]) {
+        index += 1;
+    }
+    find_left_skipable(list, index, protrusion).unwrap_or(0)
+}
+
+/// pdfTeX's `total_pw(q, p)` (pdftex.web:24654): the protrusion of a
+/// candidate line from break `from` to break `to`, added to the line's
+/// shortfall when `\pdfprotrudechars > 1`.
+fn total_pw(
+    list: &[Node],
+    from: Option<usize>,
+    to: usize,
+    protrusion: &dyn Protrusion,
+) -> i32 {
+    let n = list.len();
+    let content_start = line_start(list, from);
+    let right = if to >= n {
+        if n == 0 || content_start >= n {
+            0
+        } else {
+            find_right_skipable(list, n - 1, content_start, protrusion).unwrap_or(0)
+        }
+    } else if let Some(Node::Discretionary(d)) = list.get(to) {
+        if let Some(last) = d.pre.last() {
+            protrusion.right_width(last)
+        } else if to == 0 || content_start >= to {
+            0
+        } else {
+            find_right_skipable(list, to - 1, content_start, protrusion).unwrap_or(0)
+        }
+    } else if to == 0 || content_start >= to {
+        0
+    } else {
+        find_right_skipable(list, to - 1, content_start, protrusion).unwrap_or(0)
+    };
+    let left = if let Some(at) = from {
+        match list.get(at) {
+            Some(Node::Discretionary(d)) => {
+                if let Some(first) = d.post.first() {
+                    protrusion.left_width(first)
+                } else {
+                    find_left_total(list, at + 1, protrusion)
+                }
+            }
+            _ => find_left_total(list, at, protrusion),
+        }
+    } else {
+        find_left_total(list, 0, protrusion)
+    };
+    left + right
 }
 
 /// The paragraph parameters "line_break" reads (tex.web:16054).
@@ -385,12 +639,7 @@ fn breaks_of(
                     });
                 }
             }
-            Node::Dir(kind)
-                if matches!(
-                    kind,
-                    DirKind::BeginL | DirKind::EndL | DirKind::BeginR | DirKind::EndR
-                ) =>
-            {
+            Node::Dir(DirKind::BeginL | DirKind::EndL | DirKind::BeginR | DirKind::EndR) => {
                 // e-TeX's `kern_break` for a direction math node: a glue
                 // right after it is reached by breaking at the node itself
                 // (etex.ch:1919).
@@ -940,6 +1189,7 @@ fn run_pass(
     extra_stretch: i64,
     looseness: i32,
     start_line: i32,
+    protrusion: Option<&dyn Protrusion>,
     scratch: &mut PassScratch,
     mut trace: Option<&mut String>,
 ) -> Option<PassResult> {
@@ -1125,6 +1375,12 @@ fn run_pass(
             // count uses its own width instead of being collapsed into one.
             let (_, width) = shape.at(l, params.width);
             let shortfall = i64::from(width) - seg.width;
+            let shortfall = match protrusion {
+                Some(protrusion) if protrusion.affects_line_breaking() => {
+                    shortfall + i64::from(total_pw(list, from, brk.at, protrusion))
+                }
+                _ => shortfall,
+            };
             let (base_b, base_fit) = badness_and_fit(shortfall, &seg);
 
             // e-TeX's last-line algorithm, in TeX's own order: the
@@ -1481,6 +1737,42 @@ pub fn break_lines_with_lr_looseness_from(
     )
 }
 
+/// [`break_lines_with_lr_looseness_from`] carrying character protrusion
+/// (`\pdfprotrudechars`): the trait supplies the first/last protrusion
+/// widths and, when it also affects line breaking, inserts margin kerns.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn break_lines_with_lr_looseness_from_protrusion(
+    list: &[Node],
+    params: &Params,
+    shape: Shape<'_>,
+    hyphenator: Option<&Hyphenator>,
+    initial: &[DirKind],
+    looseness: i32,
+    start_line: i32,
+    protrusion: Option<&dyn Protrusion>,
+) -> (Vec<Line>, Vec<DirKind>) {
+    let start_line = start_line.max(1);
+    let plan = break_paragraph_owned_looseness_from_impl(
+        list.to_vec(),
+        params,
+        shape,
+        hyphenator,
+        looseness,
+        start_line,
+        None,
+        protrusion,
+    );
+    let BrokenParagraph { nodes, breaks, .. } = plan;
+    let initial: Vec<LrOpen> = initial
+        .iter()
+        .filter_map(|kind| LrOpen::from_kind(*kind))
+        .collect();
+    let (lines, lr) =
+        build_lines_owned(nodes, &breaks, params, shape, &initial, start_line, protrusion);
+    (lines, lr.iter().map(|open| open.kind()).collect())
+}
+
 /// [`break_lines_with_lr_looseness_from`] with the `\\tracingparagraphs`
 /// trace of the pass that chose the breaks.
 #[must_use]
@@ -1493,6 +1785,24 @@ pub fn break_lines_with_lr_looseness_from_traced(
     looseness: i32,
     start_line: i32,
 ) -> (Vec<Line>, Vec<DirKind>, String) {
+    break_lines_with_lr_looseness_from_traced_protrusion(
+        list, params, shape, hyphenator, initial, looseness, start_line, None,
+    )
+}
+
+/// [`break_lines_with_lr_looseness_from_traced`] with character protrusion.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn break_lines_with_lr_looseness_from_traced_protrusion(
+    list: &[Node],
+    params: &Params,
+    shape: Shape<'_>,
+    hyphenator: Option<&Hyphenator>,
+    initial: &[DirKind],
+    looseness: i32,
+    start_line: i32,
+    protrusion: Option<&dyn Protrusion>,
+) -> (Vec<Line>, Vec<DirKind>, String) {
     let start_line = start_line.max(1);
     let mut trace = String::new();
     let plan = break_paragraph_owned_looseness_from_impl(
@@ -1503,13 +1813,15 @@ pub fn break_lines_with_lr_looseness_from_traced(
         looseness,
         start_line,
         Some(&mut trace),
+        protrusion,
     );
     let BrokenParagraph { nodes, breaks, .. } = plan;
     let initial: Vec<LrOpen> = initial
         .iter()
         .filter_map(|kind| LrOpen::from_kind(*kind))
         .collect();
-    let (lines, lr) = build_lines_owned(nodes, &breaks, params, shape, &initial, start_line);
+    let (lines, lr) =
+        build_lines_owned(nodes, &breaks, params, shape, &initial, start_line, protrusion);
     (lines, lr.iter().map(|open| open.kind()).collect(), trace)
 }
 
@@ -1563,7 +1875,8 @@ pub fn break_lines_with_lr_owned_looseness_from(
     );
     let BrokenParagraph { nodes, breaks, .. } = plan;
     let initial: Vec<LrOpen> = initial.iter().filter_map(|kind| LrOpen::from_kind(*kind)).collect();
-    let (lines, lr) = build_lines_owned(nodes, &breaks, params, shape, &initial, start_line);
+    let (lines, lr) =
+        build_lines_owned(nodes, &breaks, params, shape, &initial, start_line, None);
     (lines, lr.iter().map(|open| open.kind()).collect())
 }
 
@@ -1700,10 +2013,11 @@ pub fn break_paragraph_owned_looseness_from(
     start_line: i32,
 ) -> BrokenParagraph {
     break_paragraph_owned_looseness_from_impl(
-        list, params, shape, hyphenator, looseness, start_line, None,
+        list, params, shape, hyphenator, looseness, start_line, None, None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn break_paragraph_owned_looseness_from_impl(
     list: Vec<Node>,
     params: &Params,
@@ -1712,6 +2026,7 @@ fn break_paragraph_owned_looseness_from_impl(
     looseness: i32,
     start_line: i32,
     mut trace: Option<&mut String>,
+    protrusion: Option<&dyn Protrusion>,
 ) -> BrokenParagraph {
     let start_line = start_line.max(1);
     let input_len = list.len();
@@ -1733,6 +2048,7 @@ fn break_paragraph_owned_looseness_from_impl(
             0,
             looseness,
             start_line,
+            protrusion,
             &mut scratch,
             trace.as_deref_mut(),
         );
@@ -1776,6 +2092,7 @@ fn break_paragraph_owned_looseness_from_impl(
             0,
             looseness,
             start_line,
+            protrusion,
             &mut scratch,
             trace.as_deref_mut(),
         );
@@ -1797,8 +2114,9 @@ fn break_paragraph_owned_looseness_from_impl(
             i64::from(params.emergency_stretch),
             looseness,
             start_line,
+            protrusion,
             &mut scratch,
-            trace.as_deref_mut(),
+            trace,
         );
     }
     let found = pass.is_some();
@@ -2722,6 +3040,72 @@ fn adjust_lr(stack: &mut Vec<LrOpen>, node: &Node) {
     }
 }
 
+fn margin_nodes(width: i32, side: MarginSide) -> [Node; 2] {
+    let tag = match side {
+        MarginSide::Left => KERN_TAG_LEFT_MARGIN,
+        MarginSide::Right => KERN_TAG_RIGHT_MARGIN,
+    };
+    [Node::Tag(tag), Node::Kern(-width)]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BreakSite {
+    Final,
+    Glue,
+    Penalty,
+    DiscPre,
+    DiscEmpty,
+    KernOrMath,
+    Other,
+}
+
+fn insert_right_margin_kern(
+    nodes: &mut Vec<Node>,
+    content_start: usize,
+    site: BreakSite,
+    protrusion: &dyn Protrusion,
+) {
+    let len = nodes.len();
+    if len <= content_start {
+        return;
+    }
+    let search_before = |anchor: usize| -> i32 {
+        if anchor <= content_start {
+            0
+        } else {
+            find_right_skipable(nodes, anchor - 1, content_start, protrusion).unwrap_or(0)
+        }
+    };
+    let (anchor, width) = match site {
+        BreakSite::Final | BreakSite::Penalty | BreakSite::KernOrMath | BreakSite::DiscEmpty => {
+            let anchor = len - 1;
+            (anchor, search_before(anchor))
+        }
+        BreakSite::DiscPre => {
+            let width = protrusion.right_width(&nodes[len - 1]);
+            (len, width)
+        }
+        BreakSite::Glue | BreakSite::Other => (len, search_before(len)),
+    };
+    if width != 0 {
+        nodes.splice(anchor..anchor, margin_nodes(width, MarginSide::Right));
+    }
+}
+
+fn insert_left_margin_kern(
+    nodes: &mut Vec<Node>,
+    content_start: usize,
+    protrusion: &dyn Protrusion,
+) {
+    let width = find_left_skipable(nodes, content_start, protrusion).unwrap_or(0);
+    if width != 0 {
+        nodes.splice(
+            content_start..content_start,
+            margin_nodes(width, MarginSide::Left),
+        );
+    }
+}
+
 /// "post_line_break" (tex.web:17260): cut the list at the chosen breaks,
 /// moving the nodes into the lines instead of cloning them.
 fn build_lines_owned(
@@ -2731,6 +3115,7 @@ fn build_lines_owned(
     shape: Shape<'_>,
     initial: &[LrOpen],
     start_line: i32,
+    protrusion: Option<&dyn Protrusion>,
 ) -> (Vec<Line>, Vec<LrOpen>) {
     let mut lines = Vec::with_capacity(breaks.len());
     let mut from: Option<usize> = None;
@@ -2743,6 +3128,15 @@ fn build_lines_owned(
     let mut had_post = false;
     for brk in breaks {
         let end = brk.at;
+        let break_site = match list.get(end) {
+            None => BreakSite::Final,
+            Some(Node::Glue(_)) => BreakSite::Glue,
+            Some(Node::Penalty(_)) => BreakSite::Penalty,
+            Some(Node::Discretionary(d)) if d.pre.is_empty() => BreakSite::DiscEmpty,
+            Some(Node::Discretionary(_)) => BreakSite::DiscPre,
+            Some(Node::Kern(_) | Node::Math(_) | Node::Dir(_)) => BreakSite::KernOrMath,
+            Some(_) => BreakSite::Other,
+        };
         // TeX compares the specification with zero_glue, and scan_glue hands
         // back zero_glue for anything whose three dimensions are zero, so a
         // zero \leftskip adds no node however it was written (tex.web:8529).
@@ -2837,6 +3231,10 @@ fn build_lines_owned(
             had_post = false;
             next_post.clear();
         }
+        let content_start = usize::from(has_left);
+        if let Some(protrusion) = protrusion {
+            insert_right_margin_kern(&mut nodes, content_start, break_site, protrusion);
+        }
         // \rightskip takes the place of the glue the break removed, and
         // \leftskip opens every line, the first one too: \parindent is what
         // only the first line gets (tex.web:17380, 17408).
@@ -2856,6 +3254,9 @@ fn build_lines_owned(
             let ends: Vec<Node> = lr.iter().rev().map(|open| open.end()).collect();
             let before_rightskip = nodes.len().saturating_sub(1);
             nodes.splice(before_rightskip..before_rightskip, ends);
+        }
+        if let Some(protrusion) = protrusion {
+            insert_left_margin_kern(&mut nodes, content_start, protrusion);
         }
         let sums = list_sums(&nodes);
         let (_, width) = shape.at(line_number, params.width);
