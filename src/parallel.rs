@@ -34,20 +34,20 @@ use std::sync::Arc;
 #[cfg(feature = "hyphen")]
 #[derive(Clone)]
 pub struct ParHyphenator {
-    inner: Arc<ParHyphenatorInner>,
+    pub(crate) inner: Arc<ParHyphenatorInner>,
 }
 
 #[cfg(feature = "hyphen")]
 #[derive(Clone)]
-struct ParHyphenatorInner {
-    table: Hyphenation,
-    lccode: [u8; 256],
-    language: u8,
-    left: u8,
-    right: u8,
-    hyphen: Node,
-    metrics: Option<Arc<dyn FontMetrics + Send + Sync>>,
-    reshape: Option<Arc<dyn Reshape + Send + Sync>>,
+pub(crate) struct ParHyphenatorInner {
+    pub(crate) table: Hyphenation,
+    pub(crate) lccode: [u8; 256],
+    pub(crate) language: u8,
+    pub(crate) left: u8,
+    pub(crate) right: u8,
+    pub(crate) hyphen: Node,
+    pub(crate) metrics: Option<Arc<dyn FontMetrics + Send + Sync>>,
+    pub(crate) reshape: Option<Arc<dyn Reshape + Send + Sync>>,
 }
 
 #[cfg(feature = "hyphen")]

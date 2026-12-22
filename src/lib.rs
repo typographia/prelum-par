@@ -29,6 +29,10 @@ pub use parallel::{
     ParResult,
 };
 
+pub mod memo;
+pub use memo::{par_job_digest, ParMemo};
+pub use prelum_input::MemoStats;
+
 /// The metrics the hyphenation pass reads when it has to re-set a word.
 ///
 /// A break inside a ligature makes TeX delete the word's nodes and set them
