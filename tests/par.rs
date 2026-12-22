@@ -5,7 +5,11 @@
 //! arithmetic is easy to follow.
 
 use prelum_box::{Dimensions, DirKind, Glue, MathNode, Node, Order, Scaled};
-use prelum_par::{break_lines, break_paragraph, BrokenParagraph, Line, Params, Shape};
+use prelum_par::{
+    break_lines, break_lines_owned, break_lines_with_looseness,
+    break_lines_with_lr_looseness_from, break_paragraph, break_paragraph_looseness,
+    break_paragraph_owned, BrokenParagraph, Line, Params, Shape,
+};
 
 /// One point.
 const PT: Scaled = 65_536;
@@ -242,6 +246,46 @@ fn stretchable(points: i64) -> Params {
 }
 
 #[test]
+fn an_infinite_discretionary_penalty_inhibits_the_break() {
+    // `\hyphenpenalty=10000` (or `\exhyphenpenalty`) is `\inf_penalty`, not
+    // merely a large cost: `try_break` returns before considering the break
+    // (tex.web:16406).  Both kinds of discretionary must be ignored, leaving
+    // the 98/99-point line overfull in the 60-point measure.
+    for pre in [Vec::new(), vec![word(1)]] {
+        let mut p = stretchable(60);
+        p.ex_hyphen_penalty = 10_000;
+        p.hyphen_penalty = 10_000;
+        let list = vec![
+            word(49),
+            Node::disc(pre, Vec::new(), Vec::new()),
+            word(49),
+        ];
+        let lines = break_with(&list, &p);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].overfull, "{lines:?}");
+    }
+}
+
+#[test]
+fn a_discretionary_penalty_at_eject_penalty_is_forced() {
+    // A penalty at or below `\eject_penalty` is clamped to a forced break
+    // (tex.web:16406), so the rest of the paragraph cannot stay on one line
+    // even though it would fit and cost fewer demerits.
+    let mut p = stretchable(100);
+    p.line_penalty = 10;
+    p.hyphen_penalty = -10_000;
+    let list = vec![
+        word(49),
+        Node::disc(vec![word(1)], Vec::new(), Vec::new()),
+        word(49),
+    ];
+    let plan = break_paragraph(&list, &p, Shape::default(), None);
+    assert_eq!(plan.breaks.len(), 2, "{:?}", plan.breaks);
+    assert!(plan.breaks[0].hyphenated);
+    assert!(plan.breaks[0].forced);
+}
+
+#[test]
 fn rule_success_a_break_at_a_discretionary_carries_its_penalty() {
     // `try_break(ex_hyphen_penalty,hyphenated)` when the pre-break text is
     // empty, `try_break(hyphen_penalty,hyphenated)` otherwise
@@ -324,6 +368,73 @@ fn rule_success_an_overfull_line_is_reported() {
     assert_eq!(lines.len(), 1);
     assert!(lines[0].overfull);
     assert_eq!(lines[0].badness, 10_001);
+}
+
+#[test]
+fn rule_success_artificial_demerits_let_the_final_pass_continue() {
+    // The 120 point word cannot shrink into a 100 point line, so every active
+    // node would deactivate.  On the final pass TeX keeps one break with
+    // artificial demerits (zero, not the overfull line's huge demerits) so the
+    // paragraph still finishes as two lines instead of one fallback line
+    // (tex.web:16682).
+    let p = params(100);
+    let list = vec![word(120), glue(0, 100, 0), word(40)];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].overfull);
+    assert_eq!(lines[0].badness, 10_001);
+    assert_eq!(glyphs(&lines[0]), 1);
+    assert_eq!(glyphs(&lines[1]), 1);
+    assert!(!lines[1].overfull);
+}
+
+#[test]
+fn rule_success_looseness_still_selects_a_line_after_an_artificial_break() {
+    // The first line is forced overfull on the final pass by artificial
+    // demerits; the remaining words still have a one-line-longer feasible
+    // solution, which \looseness=1 chooses when tolerance allows the looser
+    // one-word lines.
+    let mut p = params(100);
+    p.pretolerance = -1;
+    p.tolerance = 10_000;
+    let list = vec![
+        word(120),
+        glue(0, 100, 0),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let plain = break_lines_with_looseness(&list, &p, Shape::default(), None, 0);
+    let loose = break_lines_with_looseness(&list, &p, Shape::default(), None, 1);
+    assert!(plain[0].overfull, "{plain:?}");
+    assert_eq!(
+        loose.len(),
+        plain.len() + 1,
+        "plain={plain:?} loose={loose:?}"
+    );
+}
+
+#[test]
+fn rule_success_a_continued_paragraph_uses_its_global_line_number() {
+    // TeX sets cur_line := prev_graf+1 in line_break, so a paragraph
+    // resumed after a display indexes \parshape with its continued line
+    // number (tex.web:17272).
+    let mut p = params(100);
+    p.right_skip = Glue::new(0, 100 * PT, 0);
+    let list = words(&[30, 30, 30], glue(10, 100, 0));
+    let shape_lines = [(0, 40 * PT), (0, 150 * PT), (0, 150 * PT)];
+    let shape = Shape {
+        lines: &shape_lines,
+        ..Shape::default()
+    };
+    let (first, _) =
+        break_lines_with_lr_looseness_from(&list, &p, shape, None, &[], 0, 1);
+    let (continued, _) =
+        break_lines_with_lr_looseness_from(&list, &p, shape, None, &[], 0, 2);
+    assert_eq!(first.len(), 2, "line 1 is narrow: {first:?}");
+    assert_eq!(continued.len(), 1, "line 2 is wide: {continued:?}");
 }
 
 #[test]
@@ -741,4 +852,188 @@ fn rule_failure_a_formula_spanning_a_line_break_opens_and_closes_with_markers_1(
     assert_eq!(lines.len(), 2);
     assert!(markers(&lines[0].nodes).is_empty());
     assert!(markers(&lines[1].nodes).is_empty());
+}
+
+/// A paragraph with every kind of node the breaker builds lines from.
+fn mixed_paragraph() -> Vec<Node> {
+    vec![
+        Node::Tag(9),
+        Node::Dir(DirKind::BeginR),
+        word(45),
+        Node::disc(vec![word(1)], vec![word(2)], vec![word(3)]),
+        Node::Tag(4),
+        glue(10, 30, 2),
+        word(35),
+        Node::kern(5 * PT),
+        glue(10, 30, 2),
+        Node::penalty(0),
+        word(40),
+        Node::Math(MathNode {
+            before: true,
+            width: 0,
+        }),
+        word(25),
+        Node::Math(MathNode {
+            before: false,
+            width: 0,
+        }),
+        Node::Dir(DirKind::EndR),
+    ]
+}
+
+fn line_parts(lines: &[Line]) -> Vec<(Vec<Node>, i32, bool, bool)> {
+    lines
+        .iter()
+        .map(|line| {
+            (
+                line.nodes.clone(),
+                line.badness,
+                line.overfull,
+                line.hyphenated,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn owned_entry_points_match_the_borrowed_ones() {
+    let mut p = params(100);
+    p.left_skip = Glue::new(3 * PT, 0, 0);
+    p.right_skip = Glue::new(2 * PT, PT, 0);
+    p.pretolerance = -1;
+    p.tolerance = 10_000;
+    p.text_direction = true;
+    p.last_line_fit = 500;
+    let list = mixed_paragraph();
+
+    let borrowed = break_paragraph(&list, &p, Shape::default(), None);
+    let owned = break_paragraph_owned(list.clone(), &p, Shape::default(), None);
+    assert_eq!(owned.nodes, borrowed.nodes);
+    assert_eq!(owned.breaks, borrowed.breaks);
+    assert_eq!(owned.plain_ranges, borrowed.plain_ranges);
+
+    let borrowed = break_lines(&list, &p, Shape::default(), None);
+    let owned = break_lines_owned(list, &p, Shape::default(), None);
+    assert_eq!(line_parts(&owned), line_parts(&borrowed));
+}
+
+#[test]
+fn a_chosen_discretionary_opens_the_next_line_with_its_post_text() {
+    let mut p = stretchable(100);
+    p.hyphen_penalty = 0;
+    p.ex_hyphen_penalty = 0;
+    let list = vec![
+        word(40),
+        Node::disc(vec![word(1)], vec![word(2)], vec![word(3)]),
+        word(40),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let glyph_widths = |line: &Line| -> Vec<Scaled> {
+        line.nodes
+            .iter()
+            .filter_map(|node| match node {
+                Node::Glyph(g) => Some(g.dims.width),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        glyph_widths(&lines[0]),
+        vec![40 * PT, PT],
+        "the pre-break text closes the first line: {:?}",
+        lines[0].nodes
+    );
+    assert_eq!(
+        glyph_widths(&lines[1]),
+        vec![2 * PT, 40 * PT],
+        "the post-break text opens the second line: {:?}",
+        lines[1].nodes
+    );
+    assert!(lines[0].hyphenated);
+}
+
+#[test]
+fn an_unchosen_discretionary_keeps_its_replacement_text() {
+    let p = params(1000);
+    let list = vec![
+        word(40),
+        Node::disc(vec![word(1)], vec![word(2)], vec![word(3)]),
+        word(40),
+    ];
+    let lines = break_with(&list, &p);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let widths: Vec<Scaled> = lines[0]
+        .nodes
+        .iter()
+        .filter_map(|node| match node {
+            Node::Glyph(g) => Some(g.dims.width),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(widths, vec![40 * PT, 3 * PT, 40 * PT]);
+    assert!(!lines[0].hyphenated);
+}
+
+// ----------------------------------------------------------------
+// \looseness and line-number classes
+// ----------------------------------------------------------------
+
+#[test]
+fn looseness_selects_fewer_and_more_lines() {
+    // Six 10pt words with glue that can shrink by 2pt each.  At 50pt the
+    // fewest-demerits solution is two lines (5 + 1: the one-line solution
+    // must shrink every glue fully and pays badness 100).  A negative
+    // \looseness takes that one-line path, a positive one adds a line.
+    // The reference pdftex gives prevgraf 1, 2, 3 for looseness -1, 0, 1.
+    let list = words(&[10, 10, 10, 10, 10, 10], glue(0, 0, 2));
+    let mut p = params(50);
+    p.pretolerance = -1;
+    p.tolerance = 10_000;
+    assert_eq!(
+        break_lines_with_looseness(&list, &p, Shape::default(), None, -1).len(),
+        1
+    );
+    assert_eq!(
+        break_lines_with_looseness(&list, &p, Shape::default(), None, 0).len(),
+        2
+    );
+    assert_eq!(
+        break_lines_with_looseness(&list, &p, Shape::default(), None, 1).len(),
+        3
+    );
+    let plan = break_paragraph_looseness(&list, &p, Shape::default(), None, 1);
+    assert_eq!(plan.breaks.len(), 3);
+    let owned = break_paragraph_owned(list, &p, Shape::default(), None);
+    assert_eq!(owned.breaks.len(), 2, "the default entry point is looseness 0");
+}
+
+#[test]
+fn parshape_keeps_a_line_number_class_per_width() {
+    // Line lengths 40pt, 50pt, then 80pt for every later line.  Zero-width
+    // 30pt words: the first two lines fit one word each, later lines two.
+    // The reference pdftex sets 8 words in 5 lines (1, 1, 2, 2, 2).
+    let mut list = Vec::new();
+    for i in 0..8 {
+        if i > 0 {
+            list.push(glue(0, 0, 0));
+        }
+        list.push(word(30));
+    }
+    let mut p = params(90);
+    p.pretolerance = -1;
+    p.tolerance = 10_000;
+    let shape_lines = [(0, 40 * PT), (0, 50 * PT), (0, 80 * PT)];
+    let shape = Shape {
+        lines: &shape_lines,
+        hang_after: 0,
+        hang_indent: 0,
+    };
+    let lines = break_lines(&list, &p, shape, None);
+    let counts: Vec<usize> = lines.iter().map(glyphs).collect();
+    assert_eq!(counts, vec![1, 1, 2, 2, 2], "{lines:?}");
+    for line in &lines[..4] {
+        assert_eq!(line.badness, 10_000, "underfull at its own shape width");
+    }
+    assert_eq!(lines[4].badness, 0, "the last line has \\parfillskip");
 }

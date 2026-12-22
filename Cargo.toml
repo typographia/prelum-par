@@ -14,6 +14,9 @@ rust-version = "1.80"
 # insert its own `Node::Discretionary`/`Node::Penalty` first.
 default = ["hyphen"]
 hyphen = ["dep:prelum-hyphen", "dep:prelum-font-tfm"]
+# Optional multi-threaded batching of independent paragraph layouts.  Off by
+# default and not compiled for wasm32; native hosts opt in explicitly.
+rayon = ["dep:rayon"]
 
 [dependencies]
 # The box model without its TeX-token whatsits (prelum-box #1): the breaker
@@ -21,6 +24,9 @@ hyphen = ["dep:prelum-hyphen", "dep:prelum-font-tfm"]
 prelum-box = { git = "https://github.com/typographia/prelum-box.git", rev = "4c487d3239d44fda5defc4669be08b6936873c40", default-features = false  }
 prelum-font-tfm = { git = "https://github.com/typographia/prelum-font-tfm.git", rev = "9b47770d5c20f542beee6452e962afe4ab15982a", optional = true  }
 prelum-hyphen = { git = "https://github.com/typographia/prelum-hyphen.git", rev = "2eee692e2bd1e214380757c5bb6bcc10a8571a86", optional = true  }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { version = "1", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

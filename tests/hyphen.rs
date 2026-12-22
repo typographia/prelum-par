@@ -9,7 +9,10 @@
 use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
 use prelum_font_tfm::{set_word, Piece, Tfm};
 use prelum_hyphen::Hyphenation;
-use prelum_par::{break_lines, break_paragraph, Hyphenator, Line, Params, Shape};
+use prelum_par::{
+    break_lines, break_lines_with_looseness, break_paragraph, break_paragraph_owned, Hyphenator,
+    Line, Params, Shape,
+};
 
 /// One point.
 const PT: Scaled = 65_536;
@@ -374,6 +377,42 @@ fn width(nodes: &[Node]) -> Scaled {
 }
 
 #[test]
+fn a_hyphenated_plan_with_no_points_keeps_the_word_range_mapping() {
+    // The first pass fails, so hyphenation runs; this table has no points at
+    // all.  The nodes stay as they were, but the word's nodes still map to
+    // the whole word range, as the hyphenation pass maps them.
+    let table = Hyphenation::new();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = vec![word(20), glue(10, 0, 0)];
+    list.extend(aaaa_letters());
+    let plan = break_paragraph(&list, &params(100), Shape::default(), Some(&h));
+    let plain = break_paragraph(&list, &params(100), Shape::default(), None);
+    assert_eq!(plan.nodes, plain.nodes);
+    assert!(!plan
+        .nodes
+        .iter()
+        .any(|node| matches!(node, Node::Discretionary(_))));
+    assert_eq!(plan.plain_ranges[2..6], vec![(2, 6); 4]);
+}
+
+#[test]
+fn an_owned_plan_matches_the_borrowed_one_with_hyphenation() {
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = vec![word(20), glue(10, 0, 0)];
+    list.extend(aaaa_letters());
+    let borrowed = break_paragraph(&list, &params(100), Shape::default(), Some(&h));
+    let owned = break_paragraph_owned(list, &params(100), Shape::default(), Some(&h));
+    assert_eq!(owned.nodes, borrowed.nodes);
+    assert_eq!(owned.breaks, borrowed.breaks);
+    assert_eq!(owned.plain_ranges, borrowed.plain_ranges);
+}
+
+#[test]
 fn a_hyphenated_plan_maps_every_node_to_the_word_it_came_from() {
     // Two words; only the second is after a glue, so only its four letters
     // are hyphenated.  Every node the run produced -- characters and the
@@ -568,6 +607,85 @@ fn the_battery_agrees_with_tex() {
             break_with(&list, &params(hsize)).len(),
             expected,
             "\\hsize={hsize}pt, {n} words"
+        );
+    }
+}
+
+#[test]
+fn rule_success_parshape_line_classes_pick_the_office_hyphen() {
+    let Some(tfm) = cmr10() else { return };
+    // `\hsize=90pt \parindent=-1em \leftskip=0pt plus 1em
+    //  \parshape=2 1em 40pt 10pt 80pt`: the first line is 40pt wide and
+    // every later line 80pt, so the second line uses a different width and
+    // the first line must hyphenate "office" after "of" (the reference
+    // pdftex sets `aaabbbof-` on the first line, then the rest of office).
+    let metrics = Metrics(tfm);
+    let mut table = Hyphenation::new();
+    table.insert_exception(0, b"office", &[2]);
+    let mut lccode = [0u8; 256];
+    for c in b"office" {
+        lccode[usize::from(*c)] = *c;
+    }
+    let hyphen = Node::glyph(1, u32::from(b'-'), dims_of(&metrics.0, b'-'));
+    let h = Hyphenator {
+        table: &table,
+        lccode: &lccode,
+        language: 0,
+        left: 1,
+        right: 1,
+        hyphen,
+        metrics: Some(&metrics),
+        reshape: None,
+    };
+    let words = [
+        "aaa", "bbb", "office", "ccc", "ddd", "eee", "fff", "ggg", "hhh",
+    ];
+    // The negative \parindent is the empty box `new_graf` puts at the head
+    // of the paragraph (tex.web:21125).
+    let mut list = vec![Node::kern(-10 * PT)];
+    list.extend(paragraph(&metrics.0, &words));
+    let shape_lines = [(10 * PT, 40 * PT), (10 * PT, 80 * PT)];
+    let shape = Shape {
+        lines: &shape_lines,
+        hang_after: 0,
+        hang_indent: 0,
+    };
+    let mut p = params(90);
+    p.left_skip = Glue::new(0, 10 * PT, 0);
+    let lines = break_lines(&list, &p, shape, Some(&h));
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].hyphenated, "the first line ends at the office hyphen");
+    let first: String = lines[0]
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            Node::Glyph(g) => char::from_u32(g.ch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first, "aaabbbof-", "{:?}", lines[0].nodes);
+}
+
+#[test]
+fn looseness_matches_tex_on_a_twenty_line_paragraph() {
+    let Some(tfm) = cmr10() else { return };
+    // \hsize=120pt \pretolerance=100 \tolerance=10000 with 140 words of
+    // `aaa bbb ... nnn` setting 20 lines in pdftex (hyphenchar -1, so the
+    // initex/plain hyphenator adds nothing).  The reference line counts for
+    // \looseness -1, 0, 1, 2, 3 are 20, 20, 21, 22, 23.
+    let words: Vec<String> = (0..140)
+        .map(|i| WORDS[i % WORDS.len()].to_string())
+        .collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let list = paragraph(&tfm, &refs);
+    let mut p = params(120);
+    p.tolerance = 10_000;
+    for (looseness, expected) in [(-1, 20), (0, 20), (1, 21), (2, 22), (3, 23)] {
+        let lines = break_lines_with_looseness(&list, &p, Shape::default(), None, looseness);
+        assert_eq!(
+            lines.len(),
+            expected,
+            "\\looseness={looseness} on a twenty-line paragraph"
         );
     }
 }
