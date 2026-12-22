@@ -4,7 +4,9 @@
 //! scaled points; one "point" here is a round number of them, so the badness
 //! arithmetic is easy to follow.
 
-use prelum_box::{Dimensions, DirKind, Glue, MathNode, Node, Order, Scaled};
+use prelum_box::{
+    Dimensions, DirKind, Glue, MathNode, Node, Order, Scaled, KERN_TAG_ACCENT, KERN_TAG_EXPLICIT,
+};
 use prelum_par::{
     break_lines, break_lines_owned, break_lines_with_looseness,
     break_lines_with_lr_looseness_from, break_paragraph, break_paragraph_looseness,
@@ -659,11 +661,10 @@ fn a_tag_does_not_change_where_the_paragraph_breaks() {
 }
 
 #[test]
-fn a_tag_between_a_kern_and_a_glue_keeps_the_kern_breakpoint() {
-    // The tag is transparent to the lookahead: the kern is still a legal
-    // breakpoint before the glue.
-    // The glue after the kern is not a legal breakpoint by itself, so the
-    // break is the kern -- and a tag between them must not take it away.
+fn a_tag_between_a_normal_kern_and_a_glue_keeps_the_glue_breakpoint() {
+    // A normal (untagged) kern is a legal predecessor for the glue after it,
+    // so the breakpoint is the glue; a generic tag between them is
+    // transparent and leaves that breakpoint in place.
     let plain = vec![
         word(40),
         glue(0, 100, 0),
@@ -683,10 +684,90 @@ fn a_tag_between_a_kern_and_a_glue_keeps_the_kern_breakpoint() {
     ];
     let a = break_paragraph(&plain, &params(100), Shape::default(), None);
     let b = break_paragraph(&tagged, &params(100), Shape::default(), None);
-    assert_eq!(a.breaks.len(), 2, "the kern and the end");
+    assert_eq!(a.breaks.len(), 2, "the glue and the end");
     assert_eq!(b.breaks.len(), 2);
-    assert_eq!(a.breaks[0].at, 3, "the kern");
-    assert_eq!(b.breaks[0].at, 3, "the kern, unchanged by the tag after it");
+    assert_eq!(a.breaks[0].at, 4, "the glue after the normal kern");
+    assert_eq!(b.breaks[0].at, 5, "the same glue, one tag later");
+}
+
+#[test]
+fn an_explicit_kern_is_its_own_breakpoint_and_keeps_its_width_out_of_the_next_line() {
+    let list = vec![
+        word(40),
+        glue(0, 100, 0),
+        word(40),
+        Node::Tag(KERN_TAG_EXPLICIT),
+        Node::kern(5 * PT),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let plan = break_paragraph(&list, &params(100), Shape::default(), None);
+    assert_eq!(plan.breaks.len(), 2, "{:?}", plan.breaks);
+    assert_eq!(plan.breaks[0].at, 4, "the explicit kern, not the glue");
+    let range = plan.line_node_range(Some(&plan.breaks[0]), &plan.breaks[1]);
+    assert!(
+        matches!(plan.nodes[range.start], Node::Glyph(_)),
+        "the explicit kern and glue are pruned: {:?}",
+        &plan.nodes[range.clone()]
+    );
+
+    // A normal kern before a glue is part of the line before the break, so
+    // its width is not zeroed.
+    let list = vec![
+        word(95),
+        Node::kern(5 * PT),
+        glue(0, 100, 0),
+        word(40),
+    ];
+    let lines = break_with(&list, &params(100));
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0]
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Kern(w) if *w == 5 * PT)),
+        "{:?}",
+        lines[0].nodes
+    );
+}
+
+#[test]
+fn line_start_pruning_discards_explicit_kerns_but_keeps_normal_and_accent_kerns() {
+    let p = params(100);
+    let split = |kern: Vec<Node>| {
+        let mut list = vec![word(40), Node::penalty(-10_000)];
+        list.extend(kern);
+        list.push(word(40));
+        let lines = break_with(&list, &p);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        lines[1].nodes.clone()
+    };
+
+    let normal = split(vec![Node::kern(5 * PT)]);
+    assert!(
+        normal
+            .iter()
+            .any(|node| matches!(node, Node::Kern(w) if *w == 5 * PT)),
+        "{normal:?}"
+    );
+
+    let explicit = split(vec![Node::Tag(KERN_TAG_EXPLICIT), Node::kern(5 * PT)]);
+    assert!(
+        !explicit
+            .iter()
+            .any(|node| matches!(node, Node::Tag(_) | Node::Kern(_))),
+        "{explicit:?}"
+    );
+
+    let accent = split(vec![Node::Tag(KERN_TAG_ACCENT), Node::kern(5 * PT)]);
+    assert!(
+        matches!(accent.first(), Some(Node::Tag(tag)) if *tag == KERN_TAG_ACCENT),
+        "{accent:?}"
+    );
+    assert!(
+        matches!(accent.get(1), Some(Node::Kern(w)) if *w == 5 * PT),
+        "{accent:?}"
+    );
 }
 
 #[test]

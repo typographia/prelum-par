@@ -10,10 +10,12 @@
 //! chosen path is the same.
 
 use prelum_box::{
-    badness, is_margin_kern_tag, print_scaled, DirKind, Discretionary, Glue, MathNode, Node,
-    Order, Scaled, KERN_TAG_ACCENT, KERN_TAG_EXPLICIT, KERN_TAG_LEFT_MARGIN,
-    KERN_TAG_RIGHT_MARGIN,
+    badness, is_explicit_kern, is_margin_kern_tag, kern_tag_at, print_scaled, DirKind,
+    Discretionary, Glue, MathNode, Node, Order, Scaled, KERN_TAG_ACCENT, KERN_TAG_EXPLICIT,
+    KERN_TAG_LEFT_MARGIN, KERN_TAG_RIGHT_MARGIN,
 };
+#[cfg(feature = "hyphen")]
+use prelum_box::{is_kern_tag, is_normal_kern};
 #[cfg(feature = "hyphen")]
 use prelum_box::Dimensions;
 #[cfg(feature = "hyphen")]
@@ -250,7 +252,7 @@ fn find_right_skipable(
 }
 
 fn find_left_total(list: &[Node], mut index: usize, protrusion: &dyn Protrusion) -> i32 {
-    while index < list.len() && discardable(&list[index]) {
+    while index < list.len() && discardable_at(list, index) {
         index += 1;
     }
     find_left_skipable(list, index, protrusion).unwrap_or(0)
@@ -428,6 +430,7 @@ pub fn language_tag(language: u8, left: u8, right: u8) -> u32 {
         | (u32::from(right & 0x3f) << 4)
 }
 
+#[cfg(feature = "hyphen")]
 fn decode_language_tag(tag: u32) -> Option<(u8, u8, u8)> {
     if tag & 0xff00_0000 != 0x4c00_0000 {
         return None;
@@ -551,22 +554,23 @@ fn list_sums(list: &[Node]) -> Sums {
     s
 }
 
-/// Whether a node is discarded at the start of a line after a break
-/// (tex.web:17290: glue, to-be-discarded kerns, maths boundaries, penalties).
-/// A leaders node is a glue node in TeX, so it goes with them.
-fn discardable(n: &Node) -> bool {
-    matches!(
-        n,
-        Node::Glue(_)
-            | Node::Leaders(_)
-            | Node::Kern(_)
-            | Node::Penalty(_)
-            | Node::Math(_)
-            // A host's tag is a marker, not material: at the head of a line
-            // it is pruned with the glue it sits in, like a whatsit's
-            // neighbours, and it must not stop the pruning.
-            | Node::Tag(_)
-    )
+/// Whether the node at `index` is discarded at the start of a line after a
+/// break (tex.web:17290: glue, explicit kerns, maths boundaries, penalties).
+/// A leaders node is a glue node in TeX, so it goes with them.  A normal or
+/// accent kern is kept, and its subtype tag stays with it; generic marker
+/// tags are still transparent like the glue they sit in.
+fn discardable_at(list: &[Node], index: usize) -> bool {
+    match &list[index] {
+        Node::Glue(_) | Node::Leaders(_) | Node::Penalty(_) | Node::Math(_) => true,
+        Node::Kern(_) => matches!(
+            kern_tag_at(list, index),
+            Some(KERN_TAG_EXPLICIT | KERN_TAG_LEFT_MARGIN | KERN_TAG_RIGHT_MARGIN)
+        ),
+        // The accent tag starts the kept accent-kern pair, so pruning stops
+        // there; an explicit or margin tag is pruned with its kern.
+        Node::Tag(tag) => *tag != KERN_TAG_ACCENT,
+        _ => false,
+    }
 }
 
 /// Whether a break at the glue after this node is legal: TeX's
@@ -621,7 +625,7 @@ fn breaks_of(
     // again by `\mathoff` (tex.web:17084): no glue inside an inline formula
     // is a legal breakpoint.
     let mut auto_breaking = true;
-    let mut previous_non_tag: Option<&Node> = None;
+    let mut previous_non_tag: Option<usize> = None;
     for (i, node) in list.iter().enumerate() {
         match node {
             Node::Math(m) => {
@@ -654,14 +658,18 @@ fn breaks_of(
             }
             Node::Glue(_) => {
                 // Legal unless the previous node cannot be one: not after
-                // glue, a kern, a penalty or a formula's boundary.  A host's
-                // tag is transparent here: the glue behaves as if the tag
-                // were not in the list.
-                let previous = previous_non_tag;
+                // glue, an explicit kern, a penalty or a formula's boundary.
+                // A normal or accent kern is a legal predecessor, and a
+                // host's tag is transparent here: the glue behaves as if the
+                // tag were not in the list.
+                let legal = previous_non_tag.is_some_and(|p| {
+                    precedes_break(&list[p])
+                        || (matches!(list[p], Node::Kern(_)) && !is_explicit_kern(list, p))
+                });
                 // The paragraph's leading glue is not a breakpoint: TeX's
                 // `prev_p` points at the glue itself there, and a glue does
                 // not precede a break (tex.web:17075, 3108).
-                if auto_breaking && previous.is_some_and(precedes_break) {
+                if auto_breaking && legal {
                     breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
@@ -683,8 +691,9 @@ fn breaks_of(
             }
             Node::Kern(_) => {
                 // `kern_break`: an explicit kern before glue is a breakpoint,
-                // but not inside a formula (tex.web:17061).
-                if auto_breaking && glue_follows(list, i) {
+                // but not inside a formula (tex.web:17061); a normal kern
+                // reaches the following glue breakpoint instead.
+                if auto_breaking && is_explicit_kern(list, i) && glue_follows(list, i) {
                     breaks.push(Breakpoint {
                         at: i,
                         penalty: 0,
@@ -718,7 +727,7 @@ fn breaks_of(
             _ => {}
         }
         if !matches!(node, Node::Tag(_)) {
-            previous_non_tag = Some(node);
+            previous_non_tag = Some(i);
         }
     }
     // The paragraph always ends with a forced break, and TeX calls that
@@ -991,7 +1000,7 @@ fn line_start(list: &[Node], from: Option<usize>) -> usize {
         return at + 1;
     }
     let mut i = at + 1;
-    while i < list.len() && discardable(&list[i]) {
+    while i < list.len() && discardable_at(list, i) {
         i += 1;
     }
     i
@@ -2319,7 +2328,7 @@ fn hyphenate_run_first_change(
         while end < run.len()
             && (letter_of(&run[end], &lang.lccode) != 0
                 || is_empty_ligature(&run[end])
-                || (matches!(run[end], Node::Kern(_))
+                || (is_normal_kern(run, end)
                     && word_letters_follow(run, end + 1, &lang.lccode)))
         {
             end += 1;
@@ -2402,14 +2411,14 @@ fn hyphenate_words(
                         lang.set(h, language, left, right);
                     }
                 }
-                let skip = matches!(
-                    &list[i],
-                    Node::Kern(_)
-                        | Node::Special(_)
-                        | Node::Write(_)
-                        | Node::SavePos
-                        | Node::Tag(_)
-                ) || is_lr_direction(&list[i]);
+                let skip = match &list[i] {
+                    // A kern tag belongs to the kern that follows it, so
+                    // stop here and leave a non-normal kern's word alone.
+                    Node::Tag(tag) => !is_kern_tag(*tag),
+                    Node::Kern(_) => is_normal_kern(&list, i),
+                    Node::Special(_) | Node::Write(_) | Node::SavePos => true,
+                    _ => is_lr_direction(&list[i]),
+                };
                 if !skip {
                     break;
                 }
@@ -2430,7 +2439,7 @@ fn hyphenate_words(
                 let mut end = i;
                 while end < list.len()
                     && (is_letter_node(&list[end])
-                        || (matches!(list[end], Node::Kern(_))
+                        || (is_normal_kern(&list, end)
                             && end + 1 < list.len()
                             && is_letter_node(&list[end + 1])))
                 {
@@ -2597,7 +2606,7 @@ fn hyphenate_run_owned(
         while end < run.len()
             && (letter_of(&run[end], &lang.lccode) != 0
                 || is_empty_ligature(&run[end])
-                || (matches!(run[end], Node::Kern(_))
+                || (is_normal_kern(run, end)
                     && word_letters_follow(run, end + 1, &lang.lccode)))
         {
             end += 1;
@@ -3147,7 +3156,7 @@ fn build_lines_owned(
             Some(at) if had_post => at + 1,
             Some(at) => {
                 let mut i = at + 1;
-                while i < list.len() && discardable(&list[i]) {
+                while i < list.len() && discardable_at(&list, i) {
                     i += 1;
                 }
                 i

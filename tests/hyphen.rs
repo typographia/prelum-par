@@ -6,7 +6,7 @@
 
 #![cfg(feature = "hyphen")]
 
-use prelum_box::{Dimensions, Glue, Node, Order, Scaled};
+use prelum_box::{Dimensions, Glue, Node, Order, Scaled, KERN_TAG_ACCENT, KERN_TAG_EXPLICIT};
 use prelum_font_tfm::{set_word, Piece, Tfm};
 use prelum_hyphen::Hyphenation;
 use prelum_par::{
@@ -688,4 +688,38 @@ fn looseness_matches_tex_on_a_twenty_line_paragraph() {
             "\\looseness={looseness} on a twenty-line paragraph"
         );
     }
+}
+
+#[test]
+fn a_non_normal_kern_before_a_word_suppresses_its_hyphenation() {
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut p = params(100);
+    p.pretolerance = -1;
+
+    let split = |kern: Vec<Node>| {
+        let mut list = vec![word(20), glue(0, 100, 0)];
+        list.extend(kern);
+        list.extend(aaaa_letters());
+        let plan = break_paragraph(&list, &p, Shape::default(), Some(&h));
+        plan.nodes
+            .iter()
+            .any(|node| matches!(node, Node::Discretionary(_)))
+    };
+
+    // A normal kern between the glue and the word is skipped by the
+    // pre-hyphenation lookahead, so the word is hyphenated.
+    assert!(split(vec![Node::kern(5 * PT)]));
+    // Explicit and accent kerns are not normal, so the following word is not
+    // hyphenated at all.
+    assert!(!split(vec![
+        Node::Tag(KERN_TAG_EXPLICIT),
+        Node::kern(5 * PT)
+    ]));
+    assert!(!split(vec![
+        Node::Tag(KERN_TAG_ACCENT),
+        Node::kern(5 * PT)
+    ]));
 }
