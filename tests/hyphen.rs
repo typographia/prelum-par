@@ -6,7 +6,10 @@
 
 #![cfg(feature = "hyphen")]
 
-use prelum_box::{Dimensions, Glue, Node, Order, Scaled, KERN_TAG_ACCENT, KERN_TAG_EXPLICIT};
+use prelum_box::{
+    Dimensions, Glue, LeaderKind, Leaders, Node, Order, Scaled, KERN_TAG_ACCENT,
+    KERN_TAG_EXPLICIT,
+};
 use prelum_font_tfm::{set_word, Piece, Tfm};
 use prelum_hyphen::Hyphenation;
 use prelum_par::{
@@ -85,6 +88,80 @@ fn hyphenator<'a>(table: &'a Hyphenation, lccode: &'a [u8; 256]) -> Hyphenator<'
         metrics: None,
         reshape: None,
     }
+}
+
+#[test]
+fn a_first_pass_break_at_an_explicit_hyphen_does_not_hyphenate() {
+    // An explicit hyphen's empty discretionary is a break in every pass
+    // (tex.web:17086).  The first pass can therefore break here without
+    // running automatic hyphenation, which is confined to the second pass
+    // (tex.web:17079); a run that ignored it there would hyphenate the
+    // hyphenatable words and leave discretionaries in the paragraph.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = Vec::new();
+    for _ in 0..4 {
+        list.push(Node::glyph(
+            0,
+            u32::from(b'a'),
+            Dimensions::new(10 * PT, 0, 0),
+        ));
+    }
+    let explicit = list.len();
+    list.push(Node::disc(Vec::new(), Vec::new(), Vec::new()));
+    for _ in 0..4 {
+        list.push(Node::glyph(
+            0,
+            u32::from(b'a'),
+            Dimensions::new(10 * PT, 0, 0),
+        ));
+    }
+    let p = params(40);
+    let plan = break_paragraph(&list, &p, Shape::default(), Some(&h));
+    assert_eq!(
+        plan.breaks[0].at, explicit,
+        "the first pass breaks at the explicit hyphen: {:?}",
+        plan.breaks
+    );
+}
+
+#[test]
+fn a_discretionary_after_the_word_aborts_hyphenation() {
+    // TeX's post-word check accepts glue and penalties but a discretionary
+    // (the empty one after an explicit hyphen) aborts (tex.web:17645), so
+    // `multiple-line` has no point inside `multiple`.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut list = Vec::new();
+    for _ in 0..4 {
+        list.push(Node::glyph(
+            0,
+            u32::from(b'a'),
+            Dimensions::new(10 * PT, 0, 0),
+        ));
+    }
+    list.push(Node::disc(Vec::new(), Vec::new(), Vec::new()));
+    for _ in 0..4 {
+        list.push(Node::glyph(
+            0,
+            u32::from(b'a'),
+            Dimensions::new(10 * PT, 0, 0),
+        ));
+    }
+    let p = params(30);
+    let plan = break_paragraph(&list, &p, Shape::default(), Some(&h));
+    assert!(
+        !plan
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Discretionary(d) if !d.pre.is_empty())),
+        "no hyphen points before the explicit hyphen: {:?}",
+        plan.nodes
+    );
 }
 
 #[test]
@@ -374,6 +451,36 @@ fn aaaa_letters() -> Vec<Node> {
 /// The width a line's nodes take.
 fn width(nodes: &[Node]) -> Scaled {
     nodes.iter().map(|node| node.dims().width).sum()
+}
+
+#[test]
+fn a_leaders_fill_makes_the_first_pass_feasible_without_hyphenation() {
+    // Leaders are a glue node to the line breaker: their fill stretch is
+    // infinite, so the first pass succeeds and no discretionary is inserted.
+    let table = aaaa();
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let h = hyphenator(&table, &lccode);
+    let mut p = params(200);
+    p.par_fillskip = Glue::default();
+    p.tolerance = 10_000;
+    let mut list = aaaa_letters();
+    list.push(Node::Leaders(Box::new(Leaders {
+        kind: LeaderKind::Normal,
+        glue: Glue::new(0, PT, 0).with_stretch_order(Order::Fill),
+        leader: Box::new(Node::glyph(
+            0,
+            u32::from(b'x'),
+            Dimensions::new(PT, 0, 0),
+        )),
+    })));
+    let lines = break_lines(&list, &p, Shape::default(), Some(&h));
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].badness, 0);
+    assert!(!lines[0]
+        .nodes
+        .iter()
+        .any(|n| matches!(n, Node::Discretionary(_))));
 }
 
 #[test]

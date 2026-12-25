@@ -538,6 +538,11 @@ fn glue_sums(g: &Glue) -> Sums {
 fn node_sums(n: &Node) -> Sums {
     match n {
         Node::Glue(g) => glue_sums(g),
+        // TeX stores leaders as a glue node (tex.web:21902): its width,
+        // stretch and shrink are the line-breaking totals, not just its
+        // width.  A fill leader is infinite stretch that makes the first
+        // pass feasible.
+        Node::Leaders(l) => glue_sums(&l.glue),
         Node::Kern(w) => Sums {
             width: i64::from(*w),
             ..Sums::default()
@@ -618,12 +623,7 @@ struct Breakpoint {
     forced: bool,
 }
 
-fn breaks_of(
-    list: &[Node],
-    params: &Params,
-    hyphenate: bool,
-    breaks: &mut Vec<Breakpoint>,
-) {
+fn breaks_of(list: &[Node], params: &Params, breaks: &mut Vec<Breakpoint>) {
     breaks.clear();
     // `auto_breaking` starts out true, is turned off by `\mathon` and on
     // again by `\mathoff` (tex.web:17084): no glue inside an inline formula
@@ -711,8 +711,11 @@ fn breaks_of(
             // otherwise (tex.web:17130).  `try_break` first clamps the
             // penalty into range: `abs(pi)>=inf_penalty` inhibits a positive
             // penalty outright and turns a negative one into a forced break
-            // (tex.web:16406).
-            Node::Discretionary(d) if hyphenate => {
+            // (tex.web:16406).  A discretionary already in the list (such as
+            // the empty one TeX puts after an explicit hyphen, tex.web:20182)
+            // is a legal break in every pass; only automatic hyphenation is
+            // confined to the second pass.
+            Node::Discretionary(d) => {
                 let penalty = if d.pre.is_empty() {
                     params.ex_hyphen_penalty
                 } else {
@@ -1197,7 +1200,6 @@ fn run_pass(
     params: &Params,
     shape: Shape<'_>,
     threshold: i32,
-    hyphenate: bool,
     final_pass: bool,
     extra_stretch: i64,
     looseness: i32,
@@ -1235,7 +1237,7 @@ fn run_pass(
                 i64::from(par_fillskip.stretch);
         }
     }
-    breaks_of(list, params, hyphenate, breaks);
+    breaks_of(list, params, breaks);
     let n = list.len();
 
     // Prefix sums over the list, with a discretionary counted as its
@@ -2057,7 +2059,6 @@ fn break_paragraph_owned_looseness_from_impl(
             shape,
             params.pretolerance,
             false,
-            false,
             0,
             looseness,
             start_line,
@@ -2100,7 +2101,6 @@ fn break_paragraph_owned_looseness_from_impl(
             params,
             shape,
             params.tolerance,
-            true,
             final_pass,
             0,
             looseness,
@@ -2122,7 +2122,6 @@ fn break_paragraph_owned_looseness_from_impl(
             params,
             shape,
             params.tolerance,
-            true,
             true,
             i64::from(params.emergency_stretch),
             looseness,
@@ -2409,6 +2408,7 @@ fn hyphenate_words(
             }
             ranges.push((i, i + 1));
             i += 1;
+            let mut word = false;
             while i < list.len() {
                 if let Node::Tag(tag) = &list[i] {
                     if let Some((language, left, right)) = decode_language_tag(*tag) {
@@ -2423,16 +2423,56 @@ fn hyphenate_words(
                     Node::Special(_) | Node::Write(_) | Node::SavePos => true,
                     _ => is_lr_direction(&list[i]),
                 };
-                if !skip {
-                    break;
+                if skip {
+                    if let Some(out_vec) = out.as_mut() {
+                        out_vec.push(std::mem::replace(&mut list[i], Node::SavePos));
+                    }
+                    ranges.push((i, i + 1));
+                    i += 1;
+                    continue;
                 }
-                if let Some(out_vec) = out.as_mut() {
-                    out_vec.push(std::mem::replace(&mut list[i], Node::SavePos));
+                // The pre-hyphenation loop skips punctuation and other
+                // non-letter characters (`s := link(glue)`; tex.web:17570):
+                // `` `normal' `` hyphenates the `normal`, while a
+                // discretionary or other node that cannot stand before a
+                // word aborts the attempt.
+                match &list[i] {
+                    Node::Glyph(g)
+                        if g.ch < 256 && lang.lccode[g.ch as usize] == 0 =>
+                    {
+                        if let Some(out_vec) = out.as_mut() {
+                            out_vec.push(std::mem::replace(&mut list[i], Node::SavePos));
+                        }
+                        ranges.push((i, i + 1));
+                        i += 1;
+                        continue;
+                    }
+                    Node::Ligature(l) if l.components.is_empty() => {
+                        if let Some(out_vec) = out.as_mut() {
+                            out_vec.push(std::mem::replace(&mut list[i], Node::SavePos));
+                        }
+                        ranges.push((i, i + 1));
+                        i += 1;
+                        continue;
+                    }
+                    Node::Ligature(l) => {
+                        if lang.lccode[usize::from(l.components[0])] == 0 {
+                            if let Some(out_vec) = out.as_mut() {
+                                out_vec.push(std::mem::replace(&mut list[i], Node::SavePos));
+                            }
+                            ranges.push((i, i + 1));
+                            i += 1;
+                            continue;
+                        }
+                        word = true;
+                    }
+                    _ => {
+                        word = letter_of(&list[i], &lang.lccode) != 0;
+                    }
                 }
-                ranges.push((i, i + 1));
-                i += 1;
+                break;
             }
-            if i < list.len() && is_letter_node(&list[i]) {
+            if word && i < list.len() {
                 // The word runs to the last letter, and a normal kern
                 // between two letters is part of it (tex.web:17572).
                 // Stopping at that kern hyphenates "appro" and leaves
@@ -2442,10 +2482,11 @@ fn hyphenate_words(
                 let start = i;
                 let mut end = i;
                 while end < list.len()
-                    && (is_letter_node(&list[end])
+                    && (letter_of(&list[end], &lang.lccode) != 0
+                        || is_empty_ligature(&list[end])
                         || (is_normal_kern(&list, end)
                             && end + 1 < list.len()
-                            && is_letter_node(&list[end + 1])))
+                            && letter_of(&list[end + 1], &lang.lccode) != 0))
                 {
                     end += 1;
                 }
@@ -2453,7 +2494,14 @@ fn hyphenate_words(
                 // Every node the run produces -- a hyphen, a re-set piece,
                 // or a character that stayed -- came from the whole word, so
                 // they all map to its range.
-                if let Some(out_vec) = out.as_mut() {
+                if !hyphenation_allowed_after(&list, end) {
+                    if let Some(out_vec) = out.as_mut() {
+                        for node in list.iter_mut().take(end).skip(start) {
+                            out_vec.push(std::mem::replace(node, Node::SavePos));
+                        }
+                    }
+                    ranges.extend(std::iter::repeat((start, end)).take(end - start));
+                } else if let Some(out_vec) = out.as_mut() {
                     let before = out_vec.len();
                     hyphenate_run_owned(&mut list[start..end], h, &lang, &mut scratch, out_vec);
                     let produced = out_vec.len() - before;
@@ -2500,13 +2548,6 @@ fn hyphenate_words(
         i += 1;
     }
     (out.unwrap_or(list), ranges)
-}
-
-/// Whether a node can be part of a word: a character, or a ligature made of
-/// characters.
-#[cfg(feature = "hyphen")]
-fn is_letter_node(node: &Node) -> bool {
-    matches!(node, Node::Glyph(_) | Node::Ligature(_) | Node::Word(_))
 }
 
 /// A ligature node whose ligature program output has no characters (a
@@ -2580,6 +2621,45 @@ fn letter_of(node: &Node, lccode: &[u8; 256]) -> u8 {
             letter
         }
         _ => 0,
+    }
+}
+
+/// The post-word check of `hyphenate` (tex.web:17637): after the word's last
+/// letter TeX keeps scanning char and ligature nodes until it meets something
+/// that permits hyphenation.  A discretionary (such as the empty one after an
+/// explicit hyphen, tex.web:20182) aborts the attempt, which is why
+/// `multiple-line` has no hyphen points in `multiple`.
+#[cfg(feature = "hyphen")]
+fn hyphenation_allowed_after(list: &[Node], mut at: usize) -> bool {
+    loop {
+        let Some(node) = list.get(at) else {
+            return true;
+        };
+        match node {
+            Node::Glyph(_) | Node::Ligature(_) | Node::Word(_) | Node::Tag(_) => {
+                at += 1;
+            }
+            Node::Dir(_) if is_lr_direction(node) => {
+                at += 1;
+            }
+            Node::Kern(_) => {
+                if is_normal_kern(list, at) {
+                    at += 1;
+                } else {
+                    return true;
+                }
+            }
+            Node::Glue(_)
+            | Node::Leaders(_)
+            | Node::Penalty(_)
+            | Node::Ins(_)
+            | Node::Adjust(_)
+            | Node::Mark(_)
+            | Node::Special(_)
+            | Node::Write(_)
+            | Node::SavePos => return true,
+            _ => return false,
+        }
     }
 }
 
@@ -3185,10 +3265,21 @@ fn build_lines_owned(
         while i < end {
             let node = std::mem::replace(&mut list[i], Node::SavePos);
             match node {
-                Node::Discretionary(d) if d.replace.is_empty() => {
-                    nodes.push(Node::Discretionary(d));
+                Node::Discretionary(d) => {
+                    let Discretionary {
+                        pre,
+                        post,
+                        replace,
+                        replace_count,
+                    } = *d;
+                    let count = if replace.is_empty() {
+                        replace_count
+                    } else {
+                        u32::try_from(replace.len()).unwrap_or(u32::MAX)
+                    };
+                    nodes.push(Node::disc_with_count(pre, post, count));
+                    nodes.extend(replace);
                 }
-                Node::Discretionary(d) => nodes.extend(d.replace),
                 node => nodes.push(node),
             }
             i += 1;
@@ -3200,7 +3291,12 @@ fn build_lines_owned(
             match break_node {
                 Node::Discretionary(d) => {
                     hyphenated = true;
-                    let Discretionary { pre, post, replace } = *d;
+                    let Discretionary {
+                        pre,
+                        post,
+                        replace,
+                        replace_count: _,
+                    } = *d;
                     let _ = replace;
                     // TeX leaves the discretionary node at the break with
                     // empty pre/post lists (the transplant moved them),

@@ -182,6 +182,7 @@ fn encode_node(h: &mut KeyHasher, node: &Node) {
             h.list(&disc.pre, encode_node);
             h.list(&disc.post, encode_node);
             h.list(&disc.replace, encode_node);
+            h.u32(disc.replace_count);
         }
         Node::Ins(ins) => {
             h.u8(11);
