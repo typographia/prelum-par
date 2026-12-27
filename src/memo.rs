@@ -252,6 +252,7 @@ fn encode_leaders(h: &mut KeyHasher, leaders: &Leaders) {
         LeaderKind::Normal => 0,
         LeaderKind::Centered => 1,
         LeaderKind::Expanded => 2,
+        LeaderKind::Global => 3,
     });
     encode_glue(h, &leaders.glue);
     encode_node(h, &leaders.leader);

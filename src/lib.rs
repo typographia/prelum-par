@@ -716,11 +716,11 @@ fn breaks_of(list: &[Node], params: &Params, breaks: &mut Vec<Breakpoint>) {
             // is a legal break in every pass; only automatic hyphenation is
             // confined to the second pass.
             Node::Discretionary(d) => {
-                let penalty = if d.pre.is_empty() {
+                let penalty = d.penalty.unwrap_or(if d.pre.is_empty() {
                     params.ex_hyphen_penalty
                 } else {
                     params.hyphen_penalty
-                };
+                });
                 if penalty < INF_PENALTY {
                     let forced = penalty <= EJECT_PENALTY;
                     breaks.push(Breakpoint {
@@ -2164,7 +2164,7 @@ fn break_paragraph_owned_looseness_from_impl(
                     || matches!(
                         nodes.get(at),
                         Some(Node::Discretionary(d))
-                            if (if d.pre.is_empty() {
+                            if d.penalty.unwrap_or(if d.pre.is_empty() {
                                 params.ex_hyphen_penalty
                             } else {
                                 params.hyphen_penalty
@@ -3271,6 +3271,7 @@ fn build_lines_owned(
                         post,
                         replace,
                         replace_count,
+                        penalty: _,
                     } = *d;
                     let count = if replace.is_empty() {
                         replace_count
@@ -3296,6 +3297,7 @@ fn build_lines_owned(
                         post,
                         replace,
                         replace_count: _,
+                        penalty: _,
                     } = *d;
                     let _ = replace;
                     // TeX leaves the discretionary node at the break with
