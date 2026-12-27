@@ -416,6 +416,9 @@ pub struct Hyphenator<'a> {
     pub right: u8,
     /// The hyphen glyph, put in the pre-break text.
     pub hyphen: Node,
+    /// Use the per-language hyphenation data LuaTeX attaches to the table:
+    /// pre/post hyphen characters, `\hyphenationmin` and `\hjcode`.
+    pub use_lua_hyphen_data: bool,
     /// Where the metrics come from, when a word may be re-set.  Without it a
     /// break is only ever put between two nodes, never inside a ligature.
     pub metrics: Option<&'a dyn FontMetrics>,
@@ -2290,14 +2293,67 @@ fn collect_word_points(
         }
     }
     letters.clear();
+    let lua_data = if h.use_lua_hyphen_data {
+        Some(h.table.language_data(lang.language))
+    } else {
+        None
+    };
+    let mut left = i32::from(lang.left);
+    let mut right = i32::from(lang.right);
+    let mut hmin = lua_data.map_or(-1, |data| data.hyphenation_min);
+    let mut wordlen = 0i32;
     for &c in chars.iter() {
-        letters.push(if c < 256 { lang.lccode[c as usize] } else { 0 });
+        let mut length_code = None;
+        let letter = if let Some(data) = lua_data {
+            match data.hj_codes.get(&c) {
+                Some(&0) => 0,
+                Some(&code) if code <= 32 => {
+                    length_code = Some(if code == 32 { 0 } else { code });
+                    if c < 256 {
+                        c as u8
+                    } else {
+                        0
+                    }
+                }
+                Some(&code) if code <= 255 => code as u8,
+                Some(_) => 0,
+                None if c < 256 => lang.lccode[c as usize],
+                None => 0,
+            }
+        } else if c < 256 {
+            lang.lccode[c as usize]
+        } else {
+            0
+        };
+        wordlen += 1;
+        if let Some(len) = length_code {
+            if wordlen <= left {
+                left = (left - len + 1).max(1);
+            }
+            if wordlen >= right {
+                right = (right - len + 1).max(1);
+            }
+            hmin = hmin - len + 1;
+            if hmin < 0 {
+                right = 1;
+            }
+        }
+        letters.push(letter);
+    }
+    if lua_data.is_some() && (wordlen < left + right || (hmin > 0 && wordlen < hmin)) {
+        points.clear();
+        return false;
     }
     // The table fills TeX's hyf array in a reusable buffer: a non-zero value
     // at p means a break between letter p - 1 and letter p, counted from one
     // (tex.web:17558).
-    h.table
-        .hyphenate_into(lang.language, letters, lang.left, lang.right, hyf);
+    h.table.hyphenate_into(
+        lang.language,
+        letters,
+        left.clamp(0, i32::from(u8::MAX)) as u8,
+        right.clamp(0, i32::from(u8::MAX)) as u8,
+        hyf,
+    );
     points.clear();
     for (p, &value) in hyf.iter().enumerate().skip(1) {
         if value % 2 == 1 {
@@ -2519,6 +2575,7 @@ fn hyphenate_words(
                     hyphenate_word_emit(
                         &mut list[global_changed..start + changed_end],
                         h,
+                        &lang,
                         &mut scratch,
                         &mut new_out,
                     );
@@ -2700,6 +2757,23 @@ fn hyphenate_run_owned(
     }
 }
 
+/// A hyphen character in a word's own font, for LuaTeX's per-language
+/// hyphen characters.
+#[cfg(feature = "hyphen")]
+fn lua_hyphen_glyph(h: &Hyphenator, font: u16, ch: i32) -> Option<Node> {
+    if !(0..=0xFFFF).contains(&ch) {
+        return None;
+    }
+    let metrics = h.metrics?;
+    let tfm = metrics.tfm(font)?;
+    let info = tfm.char_info(u16::try_from(ch).ok()?)?;
+    Some(Node::glyph(
+        font,
+        ch as u32,
+        Dimensions::new(info.width, info.height, info.depth),
+    ))
+}
+
 /// One word: find its hyphen points and put a discretionary at each.
 ///
 /// The characters of the word are the glyphs and, for a ligature, the
@@ -2719,7 +2793,7 @@ fn hyphenate_word_owned(
         move_nodes(out, nodes);
         return;
     }
-    hyphenate_word_emit(nodes, h, scratch, out);
+    hyphenate_word_emit(nodes, h, lang, scratch, out);
 }
 
 /// Emit a word whose characters and hyphen points are already in `scratch`.
@@ -2727,6 +2801,7 @@ fn hyphenate_word_owned(
 fn hyphenate_word_emit(
     nodes: &mut [Node],
     h: &Hyphenator,
+    lang: &HyphenLang,
     scratch: &mut HyphenScratch,
     out: &mut Vec<Node>,
 ) {
@@ -2738,30 +2813,49 @@ fn hyphenate_word_emit(
         Node::Word(w) => Some(w.font),
         _ => None,
     });
-    let hyphen = match (font, h.metrics) {
-        (Some(font), Some(metrics)) => match metrics.hyphen_char(font) {
-            Some(ch) => match metrics
-                .tfm(font)
-                .and_then(|tfm| u16::try_from(ch).ok().and_then(|c| tfm.char_info(c)))
-            {
-                Some(info) => Node::glyph(
-                    font,
-                    ch,
-                    Dimensions::new(info.width, info.height, info.depth),
-                ),
+    let (hyphen, post_hyphen) = if h.use_lua_hyphen_data {
+        let data = h.table.language_data(lang.language);
+        let pre = if data.pre_hyphen_char > 0 {
+            font.and_then(|font| lua_hyphen_glyph(h, font, data.pre_hyphen_char))
+                .unwrap_or_else(|| h.hyphen.clone())
+        } else {
+            h.hyphen.clone()
+        };
+        let post = if data.post_hyphen_char > 0 {
+            font.and_then(|font| lua_hyphen_glyph(h, font, data.post_hyphen_char))
+        } else {
+            None
+        };
+        (pre, post)
+    } else {
+        let hyphen = match (font, h.metrics) {
+            (Some(font), Some(metrics)) => match metrics.hyphen_char(font) {
+                Some(ch) => match metrics
+                    .tfm(font)
+                    .and_then(|tfm| u16::try_from(ch).ok().and_then(|c| tfm.char_info(c)))
+                {
+                    Some(info) => Node::glyph(
+                        font,
+                        ch,
+                        Dimensions::new(info.width, info.height, info.depth),
+                    ),
+                    None => {
+                        move_nodes(out, nodes);
+                        return;
+                    }
+                },
+                // The font forbids hyphenation: \hyphenchar is negative.
                 None => {
                     move_nodes(out, nodes);
                     return;
                 }
             },
-            // The font forbids hyphenation: \hyphenchar is negative.
-            None => {
-                move_nodes(out, nodes);
-                return;
-            }
-        },
-        _ => h.hyphen.clone(),
+            _ => h.hyphen.clone(),
+        };
+        (hyphen, None)
     };
+    let post_hyphen = post_hyphen.as_ref();
+    let post_vec: Vec<Node> = post_hyphen.into_iter().cloned().collect();
     // A native word is one node, so a break inside it can only be made by
     // setting its two halves again (xetex.web:21590).
     if nodes.iter().any(|n| matches!(n, Node::Word(_))) {
@@ -2771,6 +2865,7 @@ fn hyphenate_word_emit(
             &scratch.points,
             h,
             &hyphen,
+            post_hyphen,
         );
         if let Some(reset) = reset {
             out.extend(reset);
@@ -2786,7 +2881,7 @@ fn hyphenate_word_emit(
     if let (Some(metrics), Some(font)) = (h.metrics, font) {
         if let Some(tfm) = metrics.tfm(font) {
             if let Some(reset) =
-                reconstituted(tfm, font, &scratch.chars, &scratch.points, &hyphen)
+                reconstituted(tfm, font, &scratch.chars, &scratch.points, &hyphen, post_hyphen)
             {
                 out.extend(reset);
                 return;
@@ -2800,6 +2895,7 @@ fn hyphenate_word_emit(
             &scratch.points,
             h,
             &hyphen,
+            post_hyphen,
         );
         if let Some(reset) = reset {
             out.extend(reset);
@@ -2816,7 +2912,11 @@ fn hyphenate_word_emit(
     for (k, node) in nodes.iter_mut().enumerate() {
         let at = chars_before as u8;
         if k > 0 && scratch.points.contains(&at) && inserted != Some(at) {
-            out.push(Node::disc(vec![hyphen.clone()], Vec::new(), Vec::new()));
+            out.push(Node::disc(
+                vec![hyphen.clone()],
+                post_vec.clone(),
+                Vec::new(),
+            ));
             inserted = Some(at);
         }
         let added = match &*node {
@@ -2854,6 +2954,7 @@ fn reconstituted(
     chars: &[u32],
     points: &[u8],
     hyphen: &Node,
+    post_hyphen: Option<&Node>,
 ) -> Option<Vec<Node>> {
     let Node::Glyph(glyph) = hyphen else {
         return None;
@@ -2913,12 +3014,17 @@ fn reconstituted(
         if at[1..].iter().any(|&after| after < cut.end) {
             return None;
         }
+        let post_extra: Vec<Node> = post_hyphen.into_iter().cloned().collect();
         let before = first < cut.end || matches!(cut.major.last(), Some(Piece::Kern(_)));
         if before {
             let mut left = chars[cut.start..=first].to_vec();
             left.push(hchar);
             let pre = pieces(set_word(tfm, &left, false), font);
-            let post = pieces(set_word(tfm, &chars[first + 1..=cut.end], false), font);
+            let mut post = post_extra.clone();
+            post.extend(pieces(
+                set_word(tfm, &chars[first + 1..=cut.end], false),
+                font,
+            ));
             out.push(Node::disc(pre, post, pieces(cut.major.clone(), font)));
         } else {
             out.extend(pieces(cut.major.clone(), font));
@@ -2929,7 +3035,11 @@ fn reconstituted(
         let hyphen_pre = pieces(set_word(tfm, &[hchar], false), font);
         for &after in &at[usize::from(before)..] {
             let _ = after;
-            out.push(Node::disc(hyphen_pre.clone(), Vec::new(), Vec::new()));
+            out.push(Node::disc(
+                hyphen_pre.clone(),
+                post_extra.clone(),
+                Vec::new(),
+            ));
         }
     }
     Some(out)
@@ -2947,6 +3057,7 @@ fn reset_native(
     points: &[u8],
     h: &Hyphenator,
     hyphen: &Node,
+    post_hyphen: Option<&Node>,
 ) -> Option<Vec<Node>> {
     let [Node::Word(word)] = nodes else {
         return None;
@@ -2964,7 +3075,11 @@ fn reset_native(
             continue;
         }
         out.push(reshape.reshape(font, &chars[from..p])?);
-        out.push(Node::disc(vec![hyphen.clone()], Vec::new(), Vec::new()));
+        out.push(Node::disc(
+            vec![hyphen.clone()],
+            post_hyphen.into_iter().cloned().collect(),
+            Vec::new(),
+        ));
         from = p;
     }
     out.push(reshape.reshape(font, &chars[from..])?);
@@ -2982,6 +3097,7 @@ fn reset_word(
     points: &[u8],
     h: &Hyphenator,
     hyphen: &Node,
+    post_hyphen: Option<&Node>,
 ) -> Option<Vec<Node>> {
     let metrics = h.metrics?;
     let font = match nodes.first()? {
@@ -3015,7 +3131,11 @@ fn reset_word(
             set_word(tfm, &chars[from..p], boundary && from == 0),
             font,
         ));
-        out.push(Node::disc(vec![hyphen.clone()], Vec::new(), Vec::new()));
+        out.push(Node::disc(
+            vec![hyphen.clone()],
+            post_hyphen.into_iter().cloned().collect(),
+            Vec::new(),
+        ));
         from = p;
     }
     out.extend(pieces(

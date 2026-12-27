@@ -46,6 +46,8 @@ pub(crate) struct ParHyphenatorInner {
     pub(crate) left: u8,
     pub(crate) right: u8,
     pub(crate) hyphen: Node,
+    /// See [`Hyphenator::use_lua_hyphen_data`].
+    pub(crate) use_lua_hyphen_data: bool,
     pub(crate) metrics: Option<Arc<dyn FontMetrics + Send + Sync>>,
     pub(crate) reshape: Option<Arc<dyn Reshape + Send + Sync>>,
 }
@@ -86,6 +88,7 @@ impl ParHyphenator {
                 left,
                 right,
                 hyphen,
+                use_lua_hyphen_data: false,
                 metrics: None,
                 reshape: None,
             }),
@@ -116,6 +119,13 @@ impl ParHyphenator {
         self
     }
 
+    /// Use the per-language LuaTeX hyphenation data in the table.
+    #[must_use]
+    pub fn with_lua_hyphen_data(mut self, use_data: bool) -> Self {
+        Arc::make_mut(&mut self.inner).use_lua_hyphen_data = use_data;
+        self
+    }
+
     fn borrowed(&self) -> Hyphenator<'_> {
         let inner = &*self.inner;
         Hyphenator {
@@ -125,6 +135,7 @@ impl ParHyphenator {
             left: inner.left,
             right: inner.right,
             hyphen: inner.hyphen.clone(),
+            use_lua_hyphen_data: inner.use_lua_hyphen_data,
             metrics: inner.metrics.as_deref().map(|m| m as &dyn FontMetrics),
             reshape: inner.reshape.as_deref().map(|r| r as &dyn Reshape),
         }

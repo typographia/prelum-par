@@ -303,6 +303,21 @@ fn encode_hyphenator(h: &mut KeyHasher, hyphenator: &crate::ParHyphenator) {
     h.u8(inner.left);
     h.u8(inner.right);
     encode_node(h, &inner.hyphen);
+    h.bool(inner.use_lua_hyphen_data);
+    if inner.use_lua_hyphen_data {
+        for data in inner.table.all_language_data() {
+            h.i32(data.pre_hyphen_char);
+            h.i32(data.post_hyphen_char);
+            h.i32(data.pre_exhyphen_char);
+            h.i32(data.post_exhyphen_char);
+            h.i32(data.hyphenation_min);
+            h.u64(data.hj_codes.len() as u64);
+            for (&ch, &code) in &data.hj_codes {
+                h.u32(ch);
+                h.i32(code);
+            }
+        }
+    }
     h.bool(inner.metrics.is_some());
     h.bool(inner.reshape.is_some());
 }

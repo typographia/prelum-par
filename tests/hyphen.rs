@@ -85,6 +85,7 @@ fn hyphenator<'a>(table: &'a Hyphenation, lccode: &'a [u8; 256]) -> Hyphenator<'
         left: 1,
         right: 1,
         hyphen: Node::glyph(0, b'-'.into(), hyphen),
+        use_lua_hyphen_data: false,
         metrics: None,
         reshape: None,
     }
@@ -320,6 +321,7 @@ fn rule_success_a_hyphen_inside_a_ligature_resets_the_word() {
         left: 1,
         right: 1,
         hyphen,
+        use_lua_hyphen_data: false,
         metrics: Some(&metrics),
         reshape: None,
     };
@@ -417,6 +419,7 @@ fn rule_failure_a_hyphen_inside_a_ligature_resets_the_word_1() {
         left: 1,
         right: 1,
         hyphen,
+        use_lua_hyphen_data: false,
         metrics: Some(&metrics),
         reshape: None,
     };
@@ -741,6 +744,7 @@ fn rule_success_parshape_line_classes_pick_the_office_hyphen() {
         left: 1,
         right: 1,
         hyphen,
+        use_lua_hyphen_data: false,
         metrics: Some(&metrics),
         reshape: None,
     };
@@ -829,4 +833,75 @@ fn a_non_normal_kern_before_a_word_suppresses_its_hyphenation() {
         Node::Tag(KERN_TAG_ACCENT),
         Node::kern(5 * PT)
     ]));
+}
+
+#[test]
+fn lua_hyphen_language_data_controls_breaks_and_glyphs() {
+    let Some(tfm) = cmr10() else {
+        return;
+    };
+    let metrics = Metrics(tfm);
+    let mut table = Hyphenation::new();
+    // The pattern matches "bb" but not "aa": only the \hjcode mapping can
+    // turn the four a's into hyphenatable letters.
+    table.insert_pattern(0, b"bb", &[0, 1, 0]).expect("a pattern");
+    table.set_hj_code(0, u32::from(b'a'), i32::from(b'b'));
+    table.set_pre_hyphen_char(0, i32::from(b'A'));
+    table.set_post_hyphen_char(0, i32::from(b'B'));
+    let mut lccode = [0u8; 256];
+    lccode[usize::from(b'a')] = b'a';
+    let a_dims = dims_of(&metrics.0, b'a');
+    let mut list = vec![Node::glue(Glue::new(0, 0, 0))];
+    list.extend((0..4).map(|_| Node::glyph(1, u32::from(b'a'), a_dims)));
+    let mut p = params(100);
+    p.pretolerance = -1;
+    p.tolerance = 10_000;
+
+    macro_rules! make_h {
+        ($table:expr) => {
+            Hyphenator {
+                table: $table,
+                lccode: &lccode,
+                language: 0,
+                left: 1,
+                right: 1,
+                hyphen: Node::glyph(1, u32::from(b'-'), dims_of(&metrics.0, b'-')),
+                use_lua_hyphen_data: true,
+                metrics: Some(&metrics),
+                reshape: None,
+            }
+        };
+    }
+    let h = make_h!(&table);
+    let plan = break_paragraph(&list, &p, Shape::default(), Some(&h));
+    let disc = plan
+        .nodes
+        .iter()
+        .find_map(|node| match node {
+            Node::Discretionary(d) if !d.pre.is_empty() => Some(d),
+            _ => None,
+        })
+        .expect("the hjcode mapping makes the word hyphenatable");
+    let pre_ch = disc.pre.iter().find_map(|node| match node {
+        Node::Glyph(g) => Some(g.ch),
+        _ => None,
+    });
+    let post_ch = disc.post.iter().find_map(|node| match node {
+        Node::Glyph(g) => Some(g.ch),
+        _ => None,
+    });
+    assert_eq!(pre_ch, Some(u32::from(b'A')));
+    assert_eq!(post_ch, Some(u32::from(b'B')));
+
+    table.set_hyphenation_min(0, 5);
+    let h = make_h!(&table);
+    let plan = break_paragraph(&list, &p, Shape::default(), Some(&h));
+    assert!(
+        !plan
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Discretionary(d) if !d.pre.is_empty())),
+        "hyphenationmin suppresses the short word: {:?}",
+        plan.nodes
+    );
 }

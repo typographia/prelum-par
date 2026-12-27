@@ -358,6 +358,7 @@ mod hyphenated {
             left: 1,
             right: 1,
             hyphen,
+            use_lua_hyphen_data: false,
             metrics: None,
             reshape: None,
         };
