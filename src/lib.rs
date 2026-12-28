@@ -2541,8 +2541,7 @@ fn hyphenate_words(
                     && (letter_of(&list[end], &lang.lccode) != 0
                         || is_empty_ligature(&list[end])
                         || (is_normal_kern(&list, end)
-                            && end + 1 < list.len()
-                            && letter_of(&list[end + 1], &lang.lccode) != 0))
+                            && word_letters_follow(&list, end + 1, &lang.lccode)))
                 {
                     end += 1;
                 }
