@@ -12,7 +12,7 @@
 use prelum_box::{
     badness, is_explicit_kern, is_margin_kern_tag, kern_tag_at, print_scaled, DirKind,
     Discretionary, Glue, MathNode, Node, Order, Scaled, KERN_TAG_ACCENT, KERN_TAG_EXPLICIT,
-    KERN_TAG_LEFT_MARGIN, KERN_TAG_RIGHT_MARGIN,
+    KERN_TAG_FONT, KERN_TAG_LEFT_MARGIN, KERN_TAG_RIGHT_MARGIN,
 };
 #[cfg(feature = "hyphen")]
 use prelum_box::{is_kern_tag, is_normal_kern};
@@ -1770,6 +1770,27 @@ pub fn break_lines_with_lr_looseness_from_protrusion(
     start_line: i32,
     protrusion: Option<&dyn Protrusion>,
 ) -> (Vec<Line>, Vec<DirKind>) {
+    let (lines, lr, _) = break_lines_with_lr_looseness_from_protrusion_passes(
+        list, params, shape, hyphenator, initial, looseness, start_line, protrusion,
+    );
+    (lines, lr)
+}
+
+/// [`break_lines_with_lr_looseness_from_protrusion`], also reporting how
+/// many line-breaking passes ran (LuaTeX's missing-character diagnostics
+/// are emitted once per pass and once while packing each line).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn break_lines_with_lr_looseness_from_protrusion_passes(
+    list: &[Node],
+    params: &Params,
+    shape: Shape<'_>,
+    hyphenator: Option<&Hyphenator>,
+    initial: &[DirKind],
+    looseness: i32,
+    start_line: i32,
+    protrusion: Option<&dyn Protrusion>,
+) -> (Vec<Line>, Vec<DirKind>, u8) {
     let start_line = start_line.max(1);
     let plan = break_paragraph_owned_looseness_from_impl(
         list.to_vec(),
@@ -1781,14 +1802,23 @@ pub fn break_lines_with_lr_looseness_from_protrusion(
         None,
         protrusion,
     );
-    let BrokenParagraph { nodes, breaks, .. } = plan;
+    let BrokenParagraph {
+        nodes,
+        breaks,
+        passes,
+        ..
+    } = plan;
     let initial: Vec<LrOpen> = initial
         .iter()
         .filter_map(|kind| LrOpen::from_kind(*kind))
         .collect();
     let (lines, lr) =
         build_lines_owned(nodes, &breaks, params, shape, &initial, start_line, protrusion);
-    (lines, lr.iter().map(|open| open.kind()).collect())
+    (
+        lines,
+        lr.iter().map(|open| open.kind()).collect(),
+        passes,
+    )
 }
 
 /// [`break_lines_with_lr_looseness_from`] with the `\\tracingparagraphs`
@@ -1821,6 +1851,26 @@ pub fn break_lines_with_lr_looseness_from_traced_protrusion(
     start_line: i32,
     protrusion: Option<&dyn Protrusion>,
 ) -> (Vec<Line>, Vec<DirKind>, String) {
+    let (lines, lr, trace, _) = break_lines_with_lr_looseness_from_traced_protrusion_passes(
+        list, params, shape, hyphenator, initial, looseness, start_line, protrusion,
+    );
+    (lines, lr, trace)
+}
+
+/// [`break_lines_with_lr_looseness_from_traced_protrusion`], also reporting
+/// the number of passes that ran.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn break_lines_with_lr_looseness_from_traced_protrusion_passes(
+    list: &[Node],
+    params: &Params,
+    shape: Shape<'_>,
+    hyphenator: Option<&Hyphenator>,
+    initial: &[DirKind],
+    looseness: i32,
+    start_line: i32,
+    protrusion: Option<&dyn Protrusion>,
+) -> (Vec<Line>, Vec<DirKind>, String, u8) {
     let start_line = start_line.max(1);
     let mut trace = String::new();
     let plan = break_paragraph_owned_looseness_from_impl(
@@ -1833,14 +1883,24 @@ pub fn break_lines_with_lr_looseness_from_traced_protrusion(
         Some(&mut trace),
         protrusion,
     );
-    let BrokenParagraph { nodes, breaks, .. } = plan;
+    let BrokenParagraph {
+        nodes,
+        breaks,
+        passes,
+        ..
+    } = plan;
     let initial: Vec<LrOpen> = initial
         .iter()
         .filter_map(|kind| LrOpen::from_kind(*kind))
         .collect();
     let (lines, lr) =
         build_lines_owned(nodes, &breaks, params, shape, &initial, start_line, protrusion);
-    (lines, lr.iter().map(|open| open.kind()).collect(), trace)
+    (
+        lines,
+        lr.iter().map(|open| open.kind()).collect(),
+        trace,
+        passes,
+    )
 }
 
 /// [`break_lines_with_lr`] taking ownership of the caller's list.
@@ -1929,6 +1989,9 @@ pub struct BrokenParagraph {
     /// the pieces of a word it re-set, map to the original word's range; the
     /// \parfillskip sentinel maps to `(list.len(), list.len())`.
     pub plain_ranges: Vec<(usize, usize)>,
+    /// How many line-breaking passes ran (1 for a first-pass fit, 2 or 3
+    /// when a later pass was tried).
+    pub passes: u8,
 }
 
 impl BrokenParagraph {
@@ -2052,12 +2115,35 @@ fn break_paragraph_owned_looseness_from_impl(
     let mut scratch = PassScratch::default();
     let mut pass = None;
     let mut done = false;
+    let mut passes = 0u8;
+    let mut nodes = plain;
+    #[cfg(feature = "hyphen")]
+    let mut recorded: Option<Vec<(usize, usize)>> = None;
+    #[cfg(not(feature = "hyphen"))]
+    let recorded: Option<Vec<(usize, usize)>> = None;
+    // LuaTeX hyphenates the whole paragraph list before line breaking, so
+    // its first pass already sees the automatic discretionaries
+    // (luatexdir/tex/linebreak.c:109, lang/texlang.c `new_hyphenation`).
+    #[cfg(feature = "hyphen")]
+    let mut lua_prehyphenated = false;
+    #[cfg(feature = "hyphen")]
+    if let Some(h) = hyphenator {
+        if h.use_lua_hyphen_data {
+            let (broken, ranges) = hyphenate_words_lua(nodes, h);
+            nodes = broken;
+            recorded = Some(ranges);
+            lua_prehyphenated = true;
+        }
+    }
+    #[cfg(not(feature = "hyphen"))]
+    let _ = hyphenator;
     if params.pretolerance >= 0 {
         if let Some(out) = trace.as_deref_mut() {
             out.push_str("@firstpass\n");
         }
+        passes = passes.saturating_add(1);
         pass = run_pass(
-            &plain,
+            &nodes,
             params,
             shape,
             params.pretolerance,
@@ -2073,25 +2159,16 @@ fn break_paragraph_owned_looseness_from_impl(
             .as_ref()
             .is_some_and(|r| looseness == 0 || r.looseness == looseness);
     }
-    // Hyphenation inserts a discretionary at every hyphen point of every
-    // word, once, before the second pass looks for breaks.  When the first
-    // pass already found the breaks (and met the requested looseness), the
-    // hyphenated list is never read, so hyphenation is skipped entirely.
-    let mut nodes = plain;
+    // TeX and XeTeX insert discretionaries at every hyphen point once,
+    // after the first pass failed, before the second pass looks for breaks.
     #[cfg(feature = "hyphen")]
-    let mut recorded: Option<Vec<(usize, usize)>> = None;
-    #[cfg(not(feature = "hyphen"))]
-    let recorded: Option<Vec<(usize, usize)>> = None;
-    #[cfg(feature = "hyphen")]
-    if !done {
+    if !done && !lua_prehyphenated {
         if let Some(h) = hyphenator {
             let (broken, ranges) = hyphenate_words(nodes, h);
             nodes = broken;
             recorded = Some(ranges);
         }
     }
-    #[cfg(not(feature = "hyphen"))]
-    let _ = hyphenator;
     if !done {
         if params.pretolerance >= 0 {
             if let Some(out) = trace.as_deref_mut() {
@@ -2099,6 +2176,7 @@ fn break_paragraph_owned_looseness_from_impl(
             }
         }
         let final_pass = params.emergency_stretch <= 0;
+        passes = passes.saturating_add(1);
         pass = run_pass(
             &nodes,
             params,
@@ -2120,6 +2198,7 @@ fn break_paragraph_owned_looseness_from_impl(
         if let Some(out) = trace.as_deref_mut() {
             out.push_str("@emergencypass\n");
         }
+        passes = passes.saturating_add(1);
         pass = run_pass(
             &nodes,
             params,
@@ -2200,6 +2279,7 @@ fn break_paragraph_owned_looseness_from_impl(
         nodes,
         breaks,
         plain_ranges,
+        passes,
     }
 }
 
@@ -2286,9 +2366,27 @@ fn collect_word_points(
     chars.clear();
     for node in nodes {
         match node {
-            Node::Glyph(g) => chars.push(g.ch),
+            Node::Glyph(g) => {
+                if let Some(letters) =
+                    lua_ligature_letters(g.ch).filter(|_| h.use_lua_hyphen_data)
+                {
+                    chars.extend(letters.iter().copied());
+                } else {
+                    chars.push(g.ch);
+                }
+            }
             Node::Ligature(l) => chars.extend(l.components.iter().map(|&c| u32::from(c))),
-            Node::Word(w) => chars.extend(w.chars.iter().copied()),
+            Node::Word(w) => {
+                for &code in &w.chars {
+                    if let Some(letters) =
+                        lua_ligature_letters(code).filter(|_| h.use_lua_hyphen_data)
+                    {
+                        chars.extend(letters.iter().copied());
+                    } else {
+                        chars.push(code);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2388,7 +2486,8 @@ fn hyphenate_run_first_change(
             && (letter_of(&run[end], &lang.lccode) != 0
                 || is_empty_ligature(&run[end])
                 || (is_normal_kern(run, end)
-                    && word_letters_follow(run, end + 1, &lang.lccode)))
+                    && word_letters_follow(run, end + 1, &lang.lccode))
+                || word_kern_follows(run, end, &lang.lccode))
         {
             end += 1;
         }
@@ -2541,7 +2640,8 @@ fn hyphenate_words(
                     && (letter_of(&list[end], &lang.lccode) != 0
                         || is_empty_ligature(&list[end])
                         || (is_normal_kern(&list, end)
-                            && word_letters_follow(&list, end + 1, &lang.lccode)))
+                            && word_letters_follow(&list, end + 1, &lang.lccode))
+                        || word_kern_follows(&list, end, &lang.lccode))
                 {
                     end += 1;
                 }
@@ -2625,6 +2725,211 @@ fn is_lr_direction(node: &Node) -> bool {
 #[cfg(feature = "hyphen")]
 fn is_empty_ligature(node: &Node) -> bool {
     matches!(node, Node::Ligature(l) if l.components.is_empty())
+}
+
+/// The ASCII letters behind a Unicode presentation ligature.  LuaTeX
+/// hyphenates the characters before shaping, so a glyph node whose nominal
+/// is `\u{FB02}` (`fl`) stands for two letters in the hyphenator.
+#[cfg(feature = "hyphen")]
+fn lua_ligature_letters(c: u32) -> Option<&'static [u32]> {
+    const FF: [u32; 2] = [0x66, 0x66];
+    const FI: [u32; 2] = [0x66, 0x69];
+    const FL: [u32; 2] = [0x66, 0x6C];
+    const FFI: [u32; 3] = [0x66, 0x66, 0x69];
+    const FFL: [u32; 3] = [0x66, 0x66, 0x6C];
+    const ST: [u32; 2] = [0x73, 0x74];
+    match c {
+        0xFB00 => Some(&FF),
+        0xFB01 => Some(&FI),
+        0xFB02 => Some(&FL),
+        0xFB03 => Some(&FFI),
+        0xFB04 => Some(&FFL),
+        0xFB05 | 0xFB06 => Some(&ST),
+        _ => None,
+    }
+}
+
+/// Whether `c` is a letter for LuaTeX hyphenation in the current language.
+#[cfg(feature = "hyphen")]
+fn lua_letter(h: &Hyphenator, lang: &HyphenLang, c: u32) -> bool {
+    if c < 256 && lang.lccode[c as usize] != 0 {
+        return true;
+    }
+    if h.use_lua_hyphen_data {
+        let data = h.table.language_data(lang.language);
+        return data.hj_codes.get(&c).is_some_and(|&code| code != 0);
+    }
+    false
+}
+
+/// Whether `node` starts a word whose first character is a letter.
+#[cfg(feature = "hyphen")]
+fn lua_letter_node(node: &Node, h: &Hyphenator, lang: &HyphenLang) -> bool {
+    match node {
+        Node::Glyph(g) => {
+            lua_letter(h, lang, g.ch)
+                || lua_ligature_letters(g.ch).is_some_and(|letters| {
+                    letters.iter().all(|&c| lua_letter(h, lang, c))
+                })
+        }
+        Node::Ligature(l) => {
+            l.components
+                .first()
+                .is_some_and(|&c| lua_letter(h, lang, u32::from(c)))
+        }
+        Node::Word(w) => w
+            .chars
+            .first()
+            .is_some_and(|&c| lua_letter(h, lang, c)),
+        _ => false,
+    }
+}
+
+/// LuaTeX's `new_hyphenation` (texlang.c): the whole paragraph list is
+/// hyphenated before line breaking, every word rather than only the words
+/// following glue, and the automatic discretionaries take part in the first
+/// pass.  Our native words already carry font-kern tag/kern pairs, which are
+/// transparent to LuaTeX's hyphenation because it runs before shaping.
+#[cfg(feature = "hyphen")]
+fn hyphenate_words_lua(mut list: Vec<Node>, h: &Hyphenator) -> (Vec<Node>, Vec<(usize, usize)>) {
+    let mut result = Vec::with_capacity(list.len());
+    let mut ranges = Vec::with_capacity(list.len());
+    let mut scratch = HyphenScratch::default();
+    let mut lang = HyphenLang::new(h);
+    let mut i = 0;
+    let mut in_math = false;
+    let mut start_ok = true;
+    while i < list.len() {
+        if let Node::Tag(tag) = &list[i] {
+            if let Some((language, left, right)) = decode_language_tag(*tag) {
+                lang.set(h, language, left, right);
+            }
+            result.push(std::mem::replace(&mut list[i], Node::SavePos));
+            ranges.push((i, i + 1));
+            i += 1;
+            continue;
+        }
+        let math_before = match &list[i] {
+            Node::Math(m) => Some(m.before),
+            _ => None,
+        };
+        if let Some(before) = math_before {
+            in_math = before;
+            result.push(std::mem::replace(&mut list[i], Node::SavePos));
+            ranges.push((i, i + 1));
+            i += 1;
+            continue;
+        }
+        let dir = match &list[i] {
+            Node::Dir(kind) => Some(*kind),
+            _ => None,
+        };
+        if let Some(kind) = dir {
+            match kind {
+                DirKind::BeginM => in_math = true,
+                DirKind::EndM => in_math = false,
+                _ => {}
+            }
+            result.push(std::mem::replace(&mut list[i], Node::SavePos));
+            ranges.push((i, i + 1));
+            i += 1;
+            continue;
+        }
+        if !in_math && start_ok && lua_letter_node(&list[i], h, &lang) {
+            let start = i;
+            let mut end = i;
+            while end < list.len() {
+                match &list[end] {
+                    Node::Glyph(g) => {
+                        let is_letter = lua_letter(h, &lang, g.ch)
+                            || lua_ligature_letters(g.ch).is_some_and(|letters| {
+                                letters.iter().all(|&c| lua_letter(h, &lang, c))
+                            });
+                        if !is_letter {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    Node::Ligature(l) => {
+                        if !l.components.is_empty()
+                            && !lua_letter(h, &lang, u32::from(l.components[0]))
+                        {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    Node::Word(_) => end += 1,
+                    Node::Tag(tag)
+                        if *tag == KERN_TAG_FONT
+                            && matches!(list.get(end + 1), Some(Node::Kern(_))) =>
+                    {
+                        if end + 2 >= list.len()
+                            || !lua_letter_node(&list[end + 2], h, &lang)
+                        {
+                            break;
+                        }
+                        end += 2;
+                    }
+                    _ => break,
+                }
+            }
+            if end > start {
+                let before = result.len();
+                let changed = hyphenation_allowed_after(&list, end)
+                    && collect_word_points(&list[start..end], h, &lang, &mut scratch);
+                if changed {
+                    hyphenate_word_emit(
+                        &mut list[start..end],
+                        h,
+                        &lang,
+                        &mut scratch,
+                        &mut result,
+                    );
+                    let produced = result.len() - before;
+                    ranges.extend(std::iter::repeat((start, end)).take(produced));
+                } else {
+                    for node in list.iter_mut().take(end).skip(start) {
+                        result.push(std::mem::replace(node, Node::SavePos));
+                        ranges.push((start, end));
+                    }
+                }
+                i = end;
+                start_ok = true;
+                continue;
+            }
+        }
+        start_ok = match &list[i] {
+            Node::Glue(_) | Node::Leaders(_) => true,
+            Node::Kern(_) => {
+                let tagged = i
+                    .checked_sub(1)
+                    .and_then(|k| list.get(k))
+                    .is_some_and(|n| matches!(n, Node::Tag(t) if *t == KERN_TAG_FONT));
+                tagged || start_ok
+            }
+            Node::Penalty(_) | Node::Discretionary(_) => false,
+            _ => start_ok,
+        };
+        result.push(std::mem::replace(&mut list[i], Node::SavePos));
+        ranges.push((i, i + 1));
+        i += 1;
+    }
+    (result, ranges)
+}
+
+/// A LuaTeX font-kern tag opens a kern that stays inside its word.
+#[cfg(feature = "hyphen")]
+fn is_font_kern_tag(node: &Node) -> bool {
+    matches!(node, Node::Tag(KERN_TAG_FONT))
+}
+
+/// Whether `from` starts a font-kern tag-kern pair followed by letters.
+#[cfg(feature = "hyphen")]
+fn word_kern_follows(run: &[Node], from: usize, lccode: &[u8; 256]) -> bool {
+    from < run.len()
+        && is_font_kern_tag(&run[from])
+        && matches!(run.get(from + 1), Some(Node::Kern(_)))
+        && word_letters_follow(run, from + 2, lccode)
 }
 
 /// Whether the letters continue after `from`, ignoring transparent empty
@@ -2747,7 +3052,8 @@ fn hyphenate_run_owned(
             && (letter_of(&run[end], &lang.lccode) != 0
                 || is_empty_ligature(&run[end])
                 || (is_normal_kern(run, end)
-                    && word_letters_follow(run, end + 1, &lang.lccode)))
+                    && word_letters_follow(run, end + 1, &lang.lccode))
+                || word_kern_follows(run, end, &lang.lccode))
         {
             end += 1;
         }
@@ -2919,9 +3225,19 @@ fn hyphenate_word_emit(
             inserted = Some(at);
         }
         let added = match &*node {
-            Node::Glyph(_) => 1,
+            Node::Glyph(g) => lua_ligature_letters(g.ch)
+                .filter(|_| h.use_lua_hyphen_data)
+                .map_or(1, <[_]>::len),
             Node::Ligature(l) => l.components.len(),
-            Node::Word(w) => w.chars.len(),
+            Node::Word(w) => w
+                .chars
+                .iter()
+                .map(|&code| {
+                    lua_ligature_letters(code)
+                        .filter(|_| h.use_lua_hyphen_data)
+                        .map_or(1, <[_]>::len)
+                })
+                .sum(),
             _ => 0,
         };
         out.push(std::mem::replace(node, Node::SavePos));
